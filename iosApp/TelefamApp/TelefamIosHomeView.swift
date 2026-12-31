@@ -45,6 +45,7 @@ struct TelefamIosHomeView: View {
     @State private var showNotificationsSheet: Bool = false
     @State private var homeGalleryPayload: TelefamIosPhotoGalleryPayload? = nil
     @State private var showChatPrivacy: Bool = false
+    @State private var showCreateChannel: Bool = false
     @State private var profileBackStack: [String] = []
     @State private var comingSoonBanner: String? = nil
     @State private var chatFilterQuery: String = ""
@@ -294,6 +295,14 @@ struct TelefamIosHomeView: View {
             )
             .preferredColorScheme(themeMode.preferredColorScheme)
         }
+        .fullScreenCover(isPresented: $showCreateChannel) {
+            TelefamIosCreateChannelView(
+                sessionStore: sessionStore,
+                serverURL: serverURL,
+                onDone: { showCreateChannel = false }
+            )
+            .preferredColorScheme(themeMode.preferredColorScheme)
+        }
         .sheet(isPresented: $showNotificationsSheet) {
             TelefamIosNotificationsView(store: feedStore) { item in
                 if !item.conversationId.isEmpty {
@@ -495,8 +504,17 @@ struct TelefamIosHomeView: View {
                     .clipShape(Circle())
             }
 
-            Button {
-                showChatPrivacy = true
+            Menu {
+                Button {
+                    showCreateChannel = true
+                } label: {
+                    Label("Create Channel", systemImage: "megaphone")
+                }
+                Button {
+                    showChatPrivacy = true
+                } label: {
+                    Label("Privacy Settings", systemImage: "shield")
+                }
             } label: {
                 Image(systemName: "ellipsis")
                     .rotationEffect(.degrees(90))
@@ -506,7 +524,7 @@ struct TelefamIosHomeView: View {
                     .background(Color.white.opacity(0.18))
                     .clipShape(Circle())
             }
-            .accessibilityLabel("Privacy and chat themes")
+            .accessibilityLabel("Chat options")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

@@ -174,6 +174,7 @@ fun TelefamHomeScreen(
   onOpenChatPrivacy: () -> Unit = {},
   onOpenArchivedChats: () -> Unit = {},
   onOpenMessageRequests: () -> Unit = {},
+  onOpenCreateChannel: () -> Unit = {},
   onOpenHomeChatSearch: () -> Unit = {},
   onOpenChatConversation: (telefam.company.data.local.ChatConversationEntity) -> Unit = {},
   onEnterChatMultiSelect: (String) -> Unit = {},
@@ -283,6 +284,7 @@ fun TelefamHomeScreen(
           onOpenArchivedChats = onOpenArchivedChats,
           onOpenMessageRequests = onOpenMessageRequests,
           onOpenChatPrivacy = onOpenChatPrivacy,
+          onOpenCreateChannel = onOpenCreateChannel,
         )
       } else if (!isFeedsTab && !isProfileTab) {
         // Red Top Bar matching Image 2 (pill Search Bar + 3-dots menu)

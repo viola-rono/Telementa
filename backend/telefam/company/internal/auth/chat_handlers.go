@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"telefam.company/backend/internal/cache"
 	"telefam.company/backend/internal/chat"
 	"telefam.company/backend/internal/contacts"
 	sanitizer "telefam.company/backend/internal/errors"
@@ -140,6 +141,7 @@ func (h *Handler) ensureChatService() *chat.Service {
 				return tier
 			},
 		})
+		h.chat.SetCacheStore(cache.NewStoreFromEnv())
 	}
 	svc := h.chat
 	h.mu.Unlock()

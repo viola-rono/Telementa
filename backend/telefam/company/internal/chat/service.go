@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"telefam.company/backend/internal/cache"
 )
 
 var (
@@ -131,6 +133,7 @@ type Service struct {
 	lastSeenMs     map[string]int64
 	calls          map[string]*storedCall
 	userActiveCall map[string]string
+	cache          cache.Store
 	nowFunc        func() time.Time
 }
 
@@ -150,6 +153,7 @@ func NewService(hooks HostHooks) *Service {
 		lastSeenMs:     make(map[string]int64),
 		calls:          make(map[string]*storedCall),
 		userActiveCall: make(map[string]string),
+		cache:          cache.NewMemoryStore(50_000),
 		nowFunc:        time.Now,
 	}
 }
@@ -381,6 +385,15 @@ func (s *Service) ListConversations(callerID string, includeArchived bool) []Con
 		return ti > tj
 	})
 	s.mu.Unlock()
+	if len(pushes) > 0 {
+		affected := []string{callerID}
+		for _, p := range pushes {
+			affected = append(affected, p.senderID)
+		}
+		s.cacheInvalidateUsers(affected...)
+	}
+	s.cachePutConversations(callerID, includeArchived, out)
+	s.cacheSetPresence(callerID, true)
 
 	for _, p := range pushes {
 		s.pushWSEvent(p.senderID, WebSocketEvent{
@@ -594,6 +607,10 @@ func (s *Service) SendMessage(callerID, convID string, req SendMessagePayload) (
 	}
 	s.lastSeenMs[callerID] = now
 	s.mu.Unlock()
+	s.cacheInvalidateUsers(callerID, peerID)
+	if opID != "" {
+		_ = s.cacheClaimOpDedupe(callerID, opID)
+	}
 
 	eventKind := "message_new"
 	if peerReqStatus == "pending_in" {
@@ -1072,7 +1089,9 @@ func (s *Service) UpdateMessageReceipt(callerID, messageID, status string) (Mess
 		c.UpdatedAtMs = now
 	}
 	dto := m.DTO
+	senderForCache := m.DTO.SenderUserID
 	s.mu.Unlock()
+	s.cacheInvalidateUsers(callerID, senderForCache)
 
 	for _, n := range notifies {
 		s.pushWSEvent(n.senderID, WebSocketEvent{
@@ -1586,6 +1605,7 @@ func (s *Service) HandleTypingSignal(callerID, convID, mode string) {
 	default:
 		cleanMode = "typing"
 	}
+	s.cacheSetTyping(convID, callerID, cleanMode)
 	s.pushWSEvent(peerID, WebSocketEvent{
 		Event:          "typing",
 		ConversationID: convID,
@@ -1658,6 +1678,7 @@ func (s *Service) registerWSClient(c *wsClient) {
 		}
 	}
 	s.mu.Unlock()
+	s.cacheSetPresence(c.userID, true)
 
 	for _, ev := range evictClients {
 		ev.close()
@@ -1764,6 +1785,9 @@ func (s *Service) unregisterWSClient(c *wsClient) {
 		}
 	}
 	s.mu.Unlock()
+	if !stillOnline {
+		s.cacheSetPresence(c.userID, false)
+	}
 
 	for _, peerID := range peers {
 		if s.canSeePresence(c.userID, peerID) {

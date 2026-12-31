@@ -3796,11 +3796,15 @@ class TelefamRepository(
 
   fun applicationContext(): Context = appContext
 
-  suspend fun wipeLocalAccountState() {
+  suspend fun wipeLocalAccountState(preserveVaultCache: Boolean = true) {
     _moderationUpdates.value = null
-    chatRepository.resetAllStateOnSignOut()
+    chatRepository.resetAllStateOnSignOut(preserveVaultCache = preserveVaultCache)
     dao.clearAllAccountData()
     TelefamVideoCacheManager.clearCachesOnSignOut(appContext)
+  }
+
+  suspend fun deleteLocalAccountOnDevice(userId: String) {
+    chatRepository.deleteLocalAccountCache(userId)
   }
 
   suspend fun flushPendingOfflineLogouts() {
@@ -4679,6 +4683,7 @@ class TelefamRepository(
         nextRetryAtMs = nowMs,
       ),
     )
+    telefam.company.sync.TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
   }
 
   private suspend fun persistSettingsSnapshot(userId: String, snapshot: SettingsSnapshot) {
@@ -6549,4 +6554,212 @@ class TelefamRepository(
     if (!resp.isSuccessful) return deviceLinkError(resp.code(), "Unable to log out other devices.")
     return telefam.company.core.DeviceLinkResult.Success(resp.body()?.revokedCount ?: 0)
   }
+
+  suspend fun checkChannelUsername(rawUsername: String): ChannelUsernameCheckResult {
+    val clean = normalizeChannelUsername(rawUsername)
+    val localErr = validateChannelUsernameFormat(clean)
+    if (localErr != null) {
+      return ChannelUsernameCheckResult(username = clean, available = false, reason = localErr)
+    }
+    val token = identityStore.sessionFlow.first().accessToken.orEmpty()
+    val api = apiService
+    if (token.isBlank() || api == null) {
+      return ChannelUsernameCheckResult(username = clean, available = false, reason = "offline")
+    }
+    val resp = runCatching {
+      api.checkChannelUsername(
+        bearer = "Bearer $token",
+        deviceFingerprint = buildDeviceFingerprint(),
+        username = clean,
+      )
+    }.getOrNull() ?: return ChannelUsernameCheckResult(username = clean, available = false, reason = "offline")
+    if (!resp.isSuccessful) {
+      return ChannelUsernameCheckResult(username = clean, available = false, reason = "error")
+    }
+    val body = resp.body() ?: return ChannelUsernameCheckResult(username = clean, available = false, reason = "error")
+    return ChannelUsernameCheckResult(
+      username = body.username.ifBlank { clean },
+      available = body.available,
+      reason = body.reason,
+    )
+  }
+
+  suspend fun createChannel(
+    clientOpId: String,
+    name: String,
+    rawUsername: String,
+    description: String,
+    visibility: String,
+    inviteEnabled: Boolean,
+    croppedSourceBitmap: android.graphics.Bitmap?,
+    cropCenterX: Float,
+    cropCenterY: Float,
+    cropZoomScale: Float,
+  ): CreateChannelOutcome {
+    val cleanName = name.trim()
+    val cleanUsername = normalizeChannelUsername(rawUsername)
+    if (cleanName.isEmpty() || cleanName.length > 80) {
+      return CreateChannelOutcome.Error("Enter a channel name (1–80 characters).")
+    }
+    validateChannelUsernameFormat(cleanUsername)?.let { reason ->
+      return CreateChannelOutcome.Error(
+        if (reason == "reserved") "This username is reserved." else "Use 5–32 lowercase letters, numbers, or underscores.",
+        usernameReason = reason,
+      )
+    }
+    val cleanDesc = description.trim().take(255)
+    val cleanVis = if (visibility == "private") "private" else "public"
+    val finalInvite = inviteEnabled || cleanVis == "private"
+
+    val token = identityStore.sessionFlow.first().accessToken.orEmpty()
+    val uid = identityStore.sessionFlow.first().userId.orEmpty()
+    val api = apiService
+    if (token.isBlank() || api == null) {
+      return CreateChannelOutcome.Error("Connect to the internet to create a channel.")
+    }
+
+    var avatarMediaId = ""
+    var localAvatarPath: String? = null
+    if (croppedSourceBitmap != null) {
+      val processed = runCatching {
+        MediaUploadProcessor.cropEncodeAndStore(
+          context = appContext,
+          sourceBitmap = croppedSourceBitmap,
+          normalizedCenterX = cropCenterX,
+          normalizedCenterY = cropCenterY,
+          zoomScale = cropZoomScale,
+        )
+      }.getOrNull() ?: return CreateChannelOutcome.Error("Could not process channel photo.")
+      localAvatarPath = processed.localFilePath
+      val bytes = runCatching { File(processed.localFilePath).readBytes() }.getOrNull()
+        ?: return CreateChannelOutcome.Error("Could not read channel photo.")
+      val uploadResp = runCatching {
+        api.uploadAvatar(
+          bearer = "Bearer $token",
+          deviceFingerprint = buildDeviceFingerprint(),
+          cropCenterX = cropCenterX,
+          cropCenterY = cropCenterY,
+          cropScale = cropZoomScale,
+          imageBody = bytes.toRequestBody("image/jpeg".toMediaType()),
+        )
+      }.getOrNull()
+      val uploadedId = if (uploadResp != null && uploadResp.isSuccessful) {
+        uploadResp.body()?.mediaId?.trim().orEmpty()
+      } else {
+        ""
+      }
+      if (uploadedId.isBlank()) {
+        return CreateChannelOutcome.Error("Photo upload failed. Try again or remove the photo.")
+      }
+      avatarMediaId = uploadedId
+      if (uid.isNotBlank()) {
+        runCatching {
+          dao.insertMediaUpload(
+            MediaUploadEntity(
+              mediaId = uploadedId,
+              ownerUserId = uid,
+              storageObjectKey = processed.storageObjectKey,
+              mimeType = processed.mimeType,
+              sha256Fingerprint = processed.sha256Fingerprint,
+              dHashFingerprint = processed.dHashFingerprint,
+              byteSize = processed.byteSize,
+              localFilePath = processed.localFilePath,
+              createdAtMs = System.currentTimeMillis(),
+            ),
+          )
+        }
+      }
+    }
+
+    val resp = runCatching {
+      api.createChannel(
+        bearer = "Bearer $token",
+        deviceFingerprint = buildDeviceFingerprint(),
+        request = telefam.company.data.network.CreateChannelRequestDto(
+          clientOpId = clientOpId,
+          name = cleanName,
+          username = cleanUsername,
+          description = cleanDesc,
+          avatarMediaId = avatarMediaId,
+          visibility = cleanVis,
+          inviteEnabled = finalInvite,
+        ),
+      )
+    }.getOrNull() ?: return CreateChannelOutcome.Error("Network unavailable. Please try again.")
+
+    if (resp.code() == 409) {
+      return CreateChannelOutcome.Error("Username is already taken.", usernameReason = "taken")
+    }
+    if (!resp.isSuccessful) {
+      val msg = when (resp.code()) {
+        429 -> "Channel limit reached. Try again later."
+        403 -> "Uploaded photo could not be verified."
+        else -> "Could not create channel."
+      }
+      return CreateChannelOutcome.Error(msg)
+    }
+
+    val dto = resp.body()?.channel ?: return CreateChannelOutcome.Error("Could not create channel.")
+    return CreateChannelOutcome.Success(
+      CreatedChannelSummary(
+        channelId = dto.channelId,
+        name = dto.name,
+        username = dto.username,
+        handleUrl = dto.handleUrl.ifBlank { "t.me/${dto.username}" },
+        description = dto.description,
+        avatarUrl = dto.avatarUrl,
+        localAvatarPath = localAvatarPath,
+        visibility = dto.visibility,
+        inviteEnabled = dto.inviteEnabled,
+        inviteLink = dto.inviteLink,
+        memberCount = dto.memberCount,
+      ),
+    )
+  }
+}
+
+data class ChannelUsernameCheckResult(
+  val username: String,
+  val available: Boolean,
+  val reason: String = "",
+)
+
+data class CreatedChannelSummary(
+  val channelId: String,
+  val name: String,
+  val username: String,
+  val handleUrl: String,
+  val description: String,
+  val avatarUrl: String,
+  val localAvatarPath: String?,
+  val visibility: String,
+  val inviteEnabled: Boolean,
+  val inviteLink: String,
+  val memberCount: Int,
+)
+
+sealed interface CreateChannelOutcome {
+  data class Success(val summary: CreatedChannelSummary) : CreateChannelOutcome
+  data class Error(val message: String, val usernameReason: String = "") : CreateChannelOutcome
+}
+
+private val CHANNEL_USERNAME_REGEX = Regex("^[a-z][a-z0-9_]{4,31}$")
+private val RESERVED_CHANNEL_USERNAMES = setOf(
+  "admin", "administrator", "support", "telefam", "official", "security",
+  "settings", "notifications", "explore", "discover", "channels", "channel",
+  "chats", "login", "signup", "profile", "stars", "billing", "payments",
+  "system", "helpdesk", "moderator", "verified", "privacy", "terms",
+)
+
+fun normalizeChannelUsername(raw: String): String =
+  raw.trim().removePrefix("@").lowercase()
+
+fun validateChannelUsernameFormat(normalized: String): String? {
+  if (!CHANNEL_USERNAME_REGEX.matches(normalized) || normalized.contains("__") || normalized.endsWith("_")) {
+    return "invalid_format"
+  }
+  if (RESERVED_CHANNEL_USERNAMES.contains(normalized)) {
+    return "reserved"
+  }
+  return null
 }

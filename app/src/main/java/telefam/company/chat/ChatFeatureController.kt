@@ -859,6 +859,47 @@ class ChatFeatureController(
     updateChat { it.copy(showMessageRequestsScreen = false) }
   }
 
+  fun openCreateChannelScreen() {
+    updateChat {
+      it.copy(
+        showCreateChannelScreen = true,
+        showArchivedChatsScreen = false,
+        showMessageRequestsScreen = false,
+      )
+    }
+  }
+
+  fun closeCreateChannelScreen() {
+    updateChat { it.copy(showCreateChannelScreen = false) }
+  }
+
+  suspend fun checkChannelUsername(rawUsername: String): telefam.company.data.repository.ChannelUsernameCheckResult =
+    repository.checkChannelUsername(rawUsername)
+
+  suspend fun createChannel(
+    clientOpId: String,
+    name: String,
+    rawUsername: String,
+    description: String,
+    visibility: String,
+    inviteEnabled: Boolean,
+    croppedSourceBitmap: android.graphics.Bitmap?,
+    cropCenterX: Float,
+    cropCenterY: Float,
+    cropZoomScale: Float,
+  ): telefam.company.data.repository.CreateChannelOutcome = repository.createChannel(
+    clientOpId = clientOpId,
+    name = name,
+    rawUsername = rawUsername,
+    description = description,
+    visibility = visibility,
+    inviteEnabled = inviteEnabled,
+    croppedSourceBitmap = croppedSourceBitmap,
+    cropCenterX = cropCenterX,
+    cropCenterY = cropCenterY,
+    cropZoomScale = cropZoomScale,
+  )
+
   fun respondToMessageRequest(conversationId: String, action: String) {
     if (uiStateFlow.value.chatState.activeRequestActionIds.contains(conversationId)) return
     updateChat { it.copy(activeRequestActionIds = it.activeRequestActionIds + conversationId) }

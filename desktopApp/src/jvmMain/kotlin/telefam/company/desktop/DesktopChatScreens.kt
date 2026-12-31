@@ -44,17 +44,21 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import kotlinx.coroutines.launch
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
@@ -94,7 +98,17 @@ fun DesktopChatsSplitScreen(
   val undoBanner by controller.undoBanner.collectAsState()
 
   var showArchived by remember { mutableStateOf(false) }
+  var showCreateChannel by remember { mutableStateOf(false) }
   val selectedIds = remember { mutableStateListOf<String>() }
+
+  if (showCreateChannel) {
+    DesktopCreateChannelScreen(
+      apiClient = apiClient,
+      onBack = { showCreateChannel = false },
+      onToast = onToast,
+    )
+    return
+  }
 
   LaunchedEffect(searchQuery) {
     if (searchQuery.isNotBlank()) controller.runGlobalSearch(searchQuery)
@@ -120,6 +134,8 @@ fun DesktopChatsSplitScreen(
             apiClient = apiClient,
             ownerUserId = ownerUserId,
             onToggleArchived = { showArchived = !showArchived },
+            onOpenCreateChannel = { showCreateChannel = true },
+            onOpenPrivacyAndThemes = onOpenPrivacyAndThemes,
             onSelectConversation = { cid -> controller.openConversation(cid) },
             onSelectPerson = { p ->
               controller.openDirectConversationByUser(p.userId, p.fullName, p.username, p.avatarUrl) {}
@@ -195,6 +211,8 @@ fun DesktopChatsSplitScreen(
           apiClient = apiClient,
           ownerUserId = ownerUserId,
           onToggleArchived = { showArchived = !showArchived },
+          onOpenCreateChannel = { showCreateChannel = true },
+          onOpenPrivacyAndThemes = onOpenPrivacyAndThemes,
           onSelectConversation = { cid -> controller.openConversation(cid) },
           onSelectPerson = { p ->
             controller.openDirectConversationByUser(p.userId, p.fullName, p.username, p.avatarUrl) {}
@@ -229,6 +247,8 @@ private fun DesktopConversationListPane(
   apiClient: DesktopApiClient,
   ownerUserId: String,
   onToggleArchived: () -> Unit,
+  onOpenCreateChannel: () -> Unit,
+  onOpenPrivacyAndThemes: () -> Unit,
   onSelectConversation: (String) -> Unit,
   onSelectPerson: (DesktopChatSearchPerson) -> Unit,
   onToggleSelection: (String) -> Unit,
@@ -288,6 +308,45 @@ private fun DesktopConversationListPane(
               fontWeight = FontWeight.SemiBold,
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             )
+          }
+          var chatsMenuExpanded by remember { mutableStateOf(false) }
+          Box {
+            Surface(
+              onClick = { chatsMenuExpanded = true },
+              shape = CircleShape,
+              color = Color.Transparent,
+              modifier = Modifier.size(36.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                DesktopChatVectorIcon(DesktopChatSvg.MORE_VERT, MaterialTheme.colorScheme.onSurface, 18.dp)
+              }
+            }
+            DropdownMenu(
+              expanded = chatsMenuExpanded,
+              onDismissRequest = { chatsMenuExpanded = false },
+            ) {
+              DropdownMenuItem(
+                text = { Text("Create Channel", fontWeight = FontWeight.Medium) },
+                onClick = {
+                  chatsMenuExpanded = false
+                  onOpenCreateChannel()
+                },
+              )
+              DropdownMenuItem(
+                text = { Text(if (showArchived) "Chats" else "Archived Chats") },
+                onClick = {
+                  chatsMenuExpanded = false
+                  onToggleArchived()
+                },
+              )
+              DropdownMenuItem(
+                text = { Text("Privacy Settings") },
+                onClick = {
+                  chatsMenuExpanded = false
+                  onOpenPrivacyAndThemes()
+                },
+              )
+            }
           }
         }
       }
@@ -629,12 +688,12 @@ private fun DesktopOneOnOneChatPane(
   onToast: (String) -> Unit,
 ) {
   val messages by controller.activeMessages.collectAsState()
-  val flags by controller.activeSecurityFlags.collectAsState()
   val greeting by controller.greetingSticker.collectAsState()
   val dissolving by controller.dissolvingMessageIds.collectAsState()
   val playingMsgId by controller.playingMessageId.collectAsState()
   val activeViewOnce by controller.activeViewOnceMsg.collectAsState()
   val viewOnceRemaining by controller.viewOnceRemainingSec.collectAsState()
+  val replyDraft by controller.replyingToMessage.collectAsState()
 
   val bubbleGradient = if (isDark) {
     listOf(Color(activeBubble.darkStartHex), Color(activeBubble.darkEndHex))
@@ -649,6 +708,8 @@ private fun DesktopOneOnOneChatPane(
   var showOverflowMenu by remember { mutableStateOf(false) }
   var showMediaDialog by remember { mutableStateOf(false) }
   var showStickerPicker by remember(conv.conversationId) { mutableStateOf(false) }
+  var showVerifyE2ee by remember(conv.conversationId) { mutableStateOf(false) }
+  var verifyState by remember(conv.conversationId) { mutableStateOf<DesktopE2eeVerificationResult>(DesktopE2eeVerificationResult.Loading) }
 
   // Voice recording & preview state
   var isRecording by remember(conv.conversationId) { mutableStateOf(false) }
@@ -658,9 +719,30 @@ private fun DesktopOneOnOneChatPane(
   var viewOnceTtlSec by remember(conv.conversationId) { mutableStateOf(0) } // 0 = Play Once
 
   val listState = rememberLazyListState()
+  val coroutineScope = rememberCoroutineScope()
+  val showScrollToBottom by remember(messages.size) {
+    derivedStateOf {
+      val info = listState.layoutInfo
+      val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+      messages.isNotEmpty() && lastVisible < (messages.lastIndex - 1)
+    }
+  }
+  val scrollColorShift by remember {
+    derivedStateOf {
+      val idx = listState.firstVisibleItemIndex
+      val off = listState.firstVisibleItemScrollOffset
+      ((idx * 0.14f) + (off / 480f)).mod(1f)
+    }
+  }
   LaunchedEffect(messages.size) {
     if (messages.isNotEmpty()) {
       listState.animateScrollToItem(messages.lastIndex)
+    }
+  }
+  LaunchedEffect(showVerifyE2ee, conv.peerUserId) {
+    if (showVerifyE2ee) {
+      verifyState = DesktopE2eeVerificationResult.Loading
+      verifyState = controller.loadE2eeVerification(conv.peerUserId)
     }
   }
 
@@ -772,6 +854,7 @@ private fun DesktopOneOnOneChatPane(
                   },
                 )
                 DropdownMenuItem(text = { Text("Themes & Privacy") }, onClick = { showOverflowMenu = false; onOpenPrivacyAndThemes() })
+                DropdownMenuItem(text = { Text("Verify E2EE") }, onClick = { showOverflowMenu = false; showVerifyE2ee = true })
                 DropdownMenuItem(
                   text = { Text(if (conv.capabilities.isBlocked) "Blocked" else "Block User", color = DesktopCrimson) },
                   onClick = {
@@ -781,24 +864,6 @@ private fun DesktopOneOnOneChatPane(
                 )
               }
             }
-          }
-        }
-      }
-
-      if (flags.isNotEmpty()) {
-        val latest = flags.first()
-        Surface(
-          color = DesktopCrimson.copy(alpha = 0.16f),
-          shape = RoundedCornerShape(10.dp),
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-        ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            DesktopChatVectorIcon(DesktopChatSvg.SHIELD_LOCK, DesktopCrimson, 14.dp)
-            Text(latest.details.ifBlank { latest.flagType }, color = DesktopCrimson, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
           }
         }
       }
@@ -848,16 +913,20 @@ private fun DesktopOneOnOneChatPane(
         } else {
           LazyColumn(
             state = listState,
-            contentPadding = PaddingValues(vertical = 10.dp),
+            contentPadding = PaddingValues(vertical = 8.dp),
             modifier = Modifier.fillMaxSize(),
           ) {
             items(messages, key = { it.messageId }) { msg ->
+              val indexInList = messages.indexOfFirst { it.messageId == msg.messageId }.coerceAtLeast(0)
+              val t = ((indexInList * 0.16f) + scrollColorShift).mod(1f)
+              val startCol = lerp(bubbleGradient.first(), bubbleGradient.last(), t)
+              val endCol = lerp(bubbleGradient.last(), bubbleGradient.first(), t * 0.65f)
               DesktopChatMessageBubble(
                 msg = msg,
                 isOwn = msg.senderUserId == ownerUserId,
                 isDissolving = dissolving.contains(msg.messageId),
                 isPlayingVoice = playingMsgId == msg.messageId,
-                bubbleGradient = bubbleGradient,
+                bubbleGradient = listOf(startCol, endCol),
                 canCopy = conv.capabilities.canCopyMessages,
                 canForward = conv.capabilities.canShareChats,
                 showReadReceipts = conv.capabilities.showReadReceipts,
@@ -866,14 +935,65 @@ private fun DesktopOneOnOneChatPane(
                 apiClient = apiClient,
                 onToggleVoice = { controller.togglePlayVoice(msg) },
                 onCopy = { onToast("Copied message") },
+                onReply = {
+                  val sender = if (msg.senderUserId == ownerUserId) "You" else conv.peerFullName.ifBlank { conv.peerUsername }
+                  controller.startReply(msg, sender)
+                },
                 onForward = { forwardMsg = msg },
                 onEdit = {
                   editingMsg = msg
-                  composerText = msg.plainText
+                  composerText = parseDesktopReplyQuote(msg.plainText)?.body ?: msg.plainText
                 },
                 onUnsend = { controller.unsendMessage(msg) },
                 onDeleteForMe = { controller.deleteMessageForSelf(msg) },
               )
+            }
+          }
+        }
+
+        if (showScrollToBottom) {
+          Surface(
+            onClick = {
+              coroutineScope.launch {
+                if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+              }
+            },
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+            modifier = Modifier
+              .align(Alignment.BottomEnd)
+              .padding(end = 14.dp, bottom = 10.dp)
+              .size(38.dp),
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              DesktopChatVectorIcon(DesktopChatSvg.ARROW_DOWN, MaterialTheme.colorScheme.onSurface, 18.dp)
+            }
+          }
+        }
+      }
+
+      if (replyDraft != null && editingMsg == null) {
+        val draft = replyDraft!!
+        Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f), modifier = Modifier.fillMaxWidth()) {
+          Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Box(
+              modifier = Modifier
+                .width(3.dp)
+                .height(28.dp)
+                .clip(CircleShape)
+                .background(accentColor),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(draft.senderName, color = accentColor, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+              Text(draft.previewText, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Surface(onClick = { controller.cancelReply() }, shape = CircleShape, color = Color.Transparent, modifier = Modifier.size(26.dp)) {
+              Box(contentAlignment = Alignment.Center) { DesktopChatVectorIcon(DesktopChatSvg.CLOSE, MaterialTheme.colorScheme.onSurfaceVariant, 14.dp) }
             }
           }
         }
@@ -1117,6 +1237,22 @@ private fun DesktopOneOnOneChatPane(
           )
         }
       }
+    }
+
+    if (showVerifyE2ee) {
+      DesktopVerifyE2eeScreen(
+        peerName = conv.peerFullName.ifBlank { conv.peerUsername },
+        state = verifyState,
+        accentColor = accentColor,
+        onClose = { showVerifyE2ee = false },
+        onRetry = {
+          coroutineScope.launch {
+            verifyState = DesktopE2eeVerificationResult.Loading
+            verifyState = controller.loadE2eeVerification(conv.peerUserId)
+          }
+        },
+        onToast = onToast,
+      )
     }
 
     // View-Once Voice Auto-Burn Modal Overlay

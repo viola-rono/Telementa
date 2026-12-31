@@ -59,7 +59,23 @@ import telefam.company.data.network.AuthSessionResponseDto
 import telefam.company.data.network.BatchConversationActionRequestDto
 import telefam.company.data.network.CallActionRequestDto
 import telefam.company.data.network.CallSignalRequestDto
+import telefam.company.data.network.ChannelDetailDto
+import telefam.company.data.network.ChannelDetailResponseDto
+import telefam.company.data.network.ChannelDto
+import telefam.company.data.network.ChannelJoinResponseDto
+import telefam.company.data.network.ChannelListResponseDto
+import telefam.company.data.network.ChannelMessageDto
+import telefam.company.data.network.ChannelMessageSingleResponseDto
+import telefam.company.data.network.ChannelMessagesListResponseDto
+import telefam.company.data.network.ChannelMuteRequestDto
+import telefam.company.data.network.ChannelMuteResponseDto
+import telefam.company.data.network.ChannelUsernameCheckResponseDto
+import telefam.company.data.network.ChannelViewsBatchRequestDto
+import telefam.company.data.network.ChannelViewsBatchResponseDto
+import telefam.company.data.network.SendChannelMessageRequestDto
 import telefam.company.data.network.ChatCallResponseDto
+import telefam.company.data.network.CreateChannelRequestDto
+import telefam.company.data.network.CreateChannelResponseDto
 import telefam.company.data.network.ChatConversationsResponseDto
 import telefam.company.data.network.ChatGlobalSearchResponseDto
 import telefam.company.data.network.ChatMessageSingleResponseDto
@@ -1400,5 +1416,120 @@ abstract class AbstractTestChatApiStub : TelefamApiService {
     deviceFingerprint: String,
   ): Response<RevokeDeviceResponseDto> = Response.success(
     RevokeDeviceResponseDto(success = true, revokedCount = 0, revokedFamilies = 0),
+  )
+
+  override suspend fun checkChannelUsername(
+    bearer: String,
+    deviceFingerprint: String,
+    username: String,
+  ): Response<ChannelUsernameCheckResponseDto> = Response.success(
+    ChannelUsernameCheckResponseDto(
+      success = true,
+      username = username.lowercase(),
+      available = true,
+    ),
+  )
+
+  override suspend fun createChannel(
+    bearer: String,
+    deviceFingerprint: String,
+    request: CreateChannelRequestDto,
+  ): Response<CreateChannelResponseDto> = Response.success(
+    CreateChannelResponseDto(
+      success = true,
+      channel = ChannelDto(
+        channelId = "ch_stub",
+        name = request.name,
+        username = request.username.lowercase(),
+        handleUrl = "t.me/${request.username.lowercase()}",
+        description = request.description,
+        avatarMediaId = request.avatarMediaId,
+        visibility = request.visibility,
+        inviteEnabled = request.inviteEnabled || request.visibility == "private",
+        inviteLink = if (request.inviteEnabled || request.visibility == "private") "t.me/+stub_token" else "",
+      ),
+    ),
+  )
+
+  override suspend fun listMyChannels(
+    bearer: String,
+    deviceFingerprint: String,
+  ): Response<ChannelListResponseDto> = Response.success(
+    ChannelListResponseDto(success = true, channels = emptyList()),
+  )
+
+  override suspend fun getChannelDetail(
+    bearer: String,
+    deviceFingerprint: String,
+    channelId: String,
+  ): Response<ChannelDetailResponseDto> = Response.success(
+    ChannelDetailResponseDto(
+      success = true,
+      channel = ChannelDetailDto(channelId = channelId, name = "Channel", memberCount = 1, isJoined = false),
+    ),
+  )
+
+  override suspend fun joinChannel(
+    bearer: String,
+    deviceFingerprint: String,
+    channelId: String,
+  ): Response<ChannelJoinResponseDto> = Response.success(
+    ChannelJoinResponseDto(success = true, isJoined = true, userRole = "subscriber", memberCount = 2),
+  )
+
+  override suspend fun setChannelMute(
+    bearer: String,
+    deviceFingerprint: String,
+    channelId: String,
+    request: ChannelMuteRequestDto,
+  ): Response<ChannelMuteResponseDto> = Response.success(
+    ChannelMuteResponseDto(success = true, isMuted = request.isMuted),
+  )
+
+  override suspend fun listChannelMessages(
+    bearer: String,
+    deviceFingerprint: String,
+    channelId: String,
+    beforeMs: Long?,
+    limit: Int,
+  ): Response<ChannelMessagesListResponseDto> = Response.success(
+    ChannelMessagesListResponseDto(success = true, messages = emptyList(), hasMore = false),
+  )
+
+  override suspend fun sendChannelMessage(
+    bearer: String,
+    deviceFingerprint: String,
+    channelId: String,
+    request: SendChannelMessageRequestDto,
+  ): Response<ChannelMessageSingleResponseDto> = Response.success(
+    ChannelMessageSingleResponseDto(
+      success = true,
+      message = ChannelMessageDto(
+        messageId = "chm_${request.clientOpId.ifBlank { "stub" }}",
+        channelId = channelId,
+        clientOpId = request.clientOpId,
+        messageType = request.messageType,
+        bodyText = request.bodyText,
+        mediaUrl = request.mediaUrl,
+        mediaId = request.mediaId,
+        voiceDurationMs = request.voiceDurationMs,
+        viewOnceTtlSec = request.viewOnceTtlSec,
+        deliveryStatus = "delivered",
+        viewCount = 1,
+        createdAtMs = System.currentTimeMillis(),
+      ),
+    ),
+  )
+
+  override suspend fun recordChannelViews(
+    bearer: String,
+    deviceFingerprint: String,
+    channelId: String,
+    request: ChannelViewsBatchRequestDto,
+  ): Response<ChannelViewsBatchResponseDto> = Response.success(
+    ChannelViewsBatchResponseDto(
+      success = true,
+      viewCounts = request.messageIds.associateWith { 1 },
+    ),
   )
 }

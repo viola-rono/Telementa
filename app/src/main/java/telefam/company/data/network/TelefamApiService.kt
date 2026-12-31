@@ -1364,6 +1364,8 @@ data class ChatMessagesListResponseDto(
   val conversation: ChatConversationDto = ChatConversationDto(),
   val messages: List<ChatMessageDto> = emptyList(),
   @Json(name = "security_flags") val securityFlags: List<ChatSecurityFlagDto> = emptyList(),
+  @Json(name = "is_delta") val isDelta: Boolean = false,
+  @Json(name = "server_epoch_ms") val serverEpochMs: Long = 0L,
 )
 
 @JsonClass(generateAdapter = true)
@@ -1852,6 +1854,152 @@ data class SendStarGiftResponseDto(
   val conversation: ChatConversationDto? = null,
   val comment: FeedCommentDto? = null,
   @Json(name = "server_epoch_ms") val serverEpochMs: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelUsernameCheckResponseDto(
+  val success: Boolean = false,
+  val username: String = "",
+  val available: Boolean = false,
+  val reason: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateChannelRequestDto(
+  @Json(name = "client_op_id") val clientOpId: String = "",
+  val name: String,
+  val username: String,
+  val description: String = "",
+  @Json(name = "avatar_media_id") val avatarMediaId: String = "",
+  val visibility: String = "public",
+  @Json(name = "invite_enabled") val inviteEnabled: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelDto(
+  @Json(name = "channel_id") val channelId: String = "",
+  @Json(name = "owner_user_id") val ownerUserId: String = "",
+  val name: String = "",
+  val username: String = "",
+  @Json(name = "handle_url") val handleUrl: String = "",
+  val description: String = "",
+  @Json(name = "avatar_media_id") val avatarMediaId: String = "",
+  @Json(name = "avatar_url") val avatarUrl: String = "",
+  val visibility: String = "public",
+  @Json(name = "invite_enabled") val inviteEnabled: Boolean = false,
+  @Json(name = "invite_link") val inviteLink: String = "",
+  @Json(name = "member_count") val memberCount: Int = 1,
+  @Json(name = "created_at_ms") val createdAtMs: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateChannelResponseDto(
+  val success: Boolean = false,
+  val channel: ChannelDto? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelListResponseDto(
+  val success: Boolean = false,
+  val channels: List<ChannelDto> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelDetailDto(
+  @Json(name = "channel_id") val channelId: String = "",
+  @Json(name = "owner_user_id") val ownerUserId: String = "",
+  val name: String = "",
+  val username: String = "",
+  @Json(name = "handle_url") val handleUrl: String = "",
+  val description: String = "",
+  @Json(name = "avatar_url") val avatarUrl: String = "",
+  val visibility: String = "public",
+  @Json(name = "member_count") val memberCount: Int = 1,
+  @Json(name = "is_joined") val isJoined: Boolean = false,
+  @Json(name = "is_muted") val isMuted: Boolean = false,
+  @Json(name = "user_role") val userRole: String = "",
+  @Json(name = "created_at_ms") val createdAtMs: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelDetailResponseDto(
+  val success: Boolean = false,
+  val channel: ChannelDetailDto? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelJoinResponseDto(
+  val success: Boolean = false,
+  @Json(name = "is_joined") val isJoined: Boolean = false,
+  @Json(name = "is_muted") val isMuted: Boolean = false,
+  @Json(name = "user_role") val userRole: String = "",
+  @Json(name = "member_count") val memberCount: Int = 1,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelMuteRequestDto(
+  @Json(name = "is_muted") val isMuted: Boolean,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelMuteResponseDto(
+  val success: Boolean = false,
+  @Json(name = "is_muted") val isMuted: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelMessageDto(
+  @Json(name = "message_id") val messageId: String = "",
+  @Json(name = "channel_id") val channelId: String = "",
+  @Json(name = "sender_user_id") val senderUserId: String = "",
+  @Json(name = "sender_name") val senderName: String = "",
+  @Json(name = "sender_avatar_url") val senderAvatarUrl: String = "",
+  @Json(name = "client_op_id") val clientOpId: String = "",
+  @Json(name = "message_type") val messageType: String = "text",
+  @Json(name = "body_text") val bodyText: String = "",
+  @Json(name = "media_url") val mediaUrl: String = "",
+  @Json(name = "media_id") val mediaId: String = "",
+  @Json(name = "voice_duration_ms") val voiceDurationMs: Long = 0L,
+  @Json(name = "view_once_ttl_sec") val viewOnceTtlSec: Int = 0,
+  @Json(name = "delivery_status") val deliveryStatus: String = "delivered",
+  @Json(name = "view_count") val viewCount: Int = 1,
+  @Json(name = "created_at_ms") val createdAtMs: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelMessagesListResponseDto(
+  val success: Boolean = false,
+  val messages: List<ChannelMessageDto> = emptyList(),
+  @Json(name = "has_more") val hasMore: Boolean = false,
+  @Json(name = "server_time_ms") val serverTimeMs: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class SendChannelMessageRequestDto(
+  @Json(name = "client_op_id") val clientOpId: String = "",
+  @Json(name = "message_type") val messageType: String = "text",
+  @Json(name = "body_text") val bodyText: String = "",
+  @Json(name = "media_url") val mediaUrl: String = "",
+  @Json(name = "media_id") val mediaId: String = "",
+  @Json(name = "voice_duration_ms") val voiceDurationMs: Long = 0L,
+  @Json(name = "view_once_ttl_sec") val viewOnceTtlSec: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelMessageSingleResponseDto(
+  val success: Boolean = false,
+  val message: ChannelMessageDto? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelViewsBatchRequestDto(
+  @Json(name = "message_ids") val messageIds: List<String>,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChannelViewsBatchResponseDto(
+  val success: Boolean = false,
+  @Json(name = "view_counts") val viewCounts: Map<String, Int> = emptyMap(),
 )
 
 interface TelefamApiService {
@@ -3162,6 +3310,73 @@ interface TelefamApiService {
     @Header("Authorization") bearer: String,
     @Header("X-Telefam-Device-FP") deviceFingerprint: String,
   ): Response<RevokeDeviceResponseDto>
+
+  @GET("v1/channels/check-username")
+  suspend fun checkChannelUsername(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+    @Query("u") username: String,
+  ): Response<ChannelUsernameCheckResponseDto>
+
+  @POST("v1/channels")
+  suspend fun createChannel(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+    @Body request: CreateChannelRequestDto,
+  ): Response<CreateChannelResponseDto>
+
+  @GET("v1/channels/mine")
+  suspend fun listMyChannels(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+  ): Response<ChannelListResponseDto>
+
+  @GET("v1/channels/{id}")
+  suspend fun getChannelDetail(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+    @Path("id") channelId: String,
+  ): Response<ChannelDetailResponseDto>
+
+  @POST("v1/channels/{id}/join")
+  suspend fun joinChannel(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+    @Path("id") channelId: String,
+  ): Response<ChannelJoinResponseDto>
+
+  @PUT("v1/channels/{id}/mute")
+  suspend fun setChannelMute(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+    @Path("id") channelId: String,
+    @Body request: ChannelMuteRequestDto,
+  ): Response<ChannelMuteResponseDto>
+
+  @GET("v1/channels/{id}/messages")
+  suspend fun listChannelMessages(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+    @Path("id") channelId: String,
+    @Query("before") beforeMs: Long? = null,
+    @Query("limit") limit: Int = 30,
+  ): Response<ChannelMessagesListResponseDto>
+
+  @POST("v1/channels/{id}/messages")
+  suspend fun sendChannelMessage(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+    @Path("id") channelId: String,
+    @Body request: SendChannelMessageRequestDto,
+  ): Response<ChannelMessageSingleResponseDto>
+
+  @POST("v1/channels/{id}/views")
+  suspend fun recordChannelViews(
+    @Header("Authorization") bearer: String,
+    @Header("X-Telefam-Device-FP") deviceFingerprint: String,
+    @Path("id") channelId: String,
+    @Body request: ChannelViewsBatchRequestDto,
+  ): Response<ChannelViewsBatchResponseDto>
 
   companion object {
     fun isAllowedBaseUrl(baseUrl: String, enforceHttps: Boolean): Boolean {

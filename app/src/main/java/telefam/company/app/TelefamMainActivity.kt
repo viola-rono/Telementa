@@ -81,6 +81,7 @@ import telefam.company.ui.screens.AppealLivenessIntroScreen
 import telefam.company.ui.screens.AppealSubmittingScreen
 import telefam.company.notifications.TelefamDeepLinkRouter
 import telefam.company.notifications.TelefamPushNotificationHelper
+import telefam.company.ui.screens.TelefamCreateChannelScreen
 import telefam.company.ui.screens.TelefamOneOnOneChatScreen
 import telefam.company.ui.screens.TelefamPhotoGalleryViewer
 import telefam.company.ui.screens.TelefamDashboardScreen
@@ -501,6 +502,7 @@ class TelefamMainActivity : ComponentActivity() {
                   onOpenChatPrivacy = viewModel::openChatPrivacy,
                   onOpenArchivedChats = viewModel.chatController::openArchivedChatsScreen,
                   onOpenMessageRequests = viewModel.chatController::openMessageRequestsScreen,
+                  onOpenCreateChannel = viewModel.chatController::openCreateChannelScreen,
                   onOpenHomeChatSearch = viewModel.chatController::openHomeChatSearch,
                   onOpenChatConversation = { conv ->
                     viewModel.chatController.openConversation(conv.conversationId, conv.peerUserId)
@@ -705,6 +707,20 @@ class TelefamMainActivity : ComponentActivity() {
               onAccept = { id -> viewModel.chatController.respondToMessageRequest(id, "accept") },
               onDecline = { id -> viewModel.chatController.respondToMessageRequest(id, "decline") },
               onBlock = { id -> viewModel.chatController.respondToMessageRequest(id, "block") },
+            )
+          }
+
+          AnimatedVisibility(
+            visible = route == AppRootRoute.HOME && uiState.chatState.showCreateChannelScreen,
+            enter = slideInVertically(initialOffsetY = { it / 8 }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it / 8 }) + fadeOut(),
+          ) {
+            TelefamCreateChannelScreen(
+              onBack = viewModel.chatController::closeCreateChannelScreen,
+              onCheckUsername = viewModel.chatController::checkChannelUsername,
+              onCreateChannel = { opId, name, uname, desc, vis, invite, bmp, cx, cy, scale ->
+                viewModel.chatController.createChannel(opId, name, uname, desc, vis, invite, bmp, cx, cy, scale)
+              },
             )
           }
 

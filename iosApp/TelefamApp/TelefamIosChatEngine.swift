@@ -1,8 +1,11 @@
 import AVFoundation
+import BackgroundTasks
 import Compression
 import CoreImage
 import CryptoKit
 import Foundation
+import Network
+import Security
 import SwiftUI
 import UIKit
 
@@ -162,6 +165,75 @@ final class TelefamIosE2eeManager {
         ]
     }
 
+    func computeSafetyVerification(
+        localUserId: String,
+        peerUserId: String,
+        peerIdentityPubB64: String
+    ) -> TelefamIosE2eeVerificationFingerprint? {
+        let cleanLocal = localUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPeer = peerUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanLocal.isEmpty,
+              !cleanPeer.isEmpty,
+              let peerRaw = Data(base64Encoded: peerIdentityPubB64),
+              !peerRaw.isEmpty else {
+            return nil
+        }
+        let peerWire = peerRaw.count == 32 ? (Data([0x05]) + peerRaw) : peerRaw
+        let localWire = Data([0x05]) + identityPriv.publicKey.rawRepresentation
+
+        func partyDigits(userId: String, keyBytes: Data) -> ([String], Data) {
+            var initial = Data([0x00, 0x01])
+            initial.append(Data(userId.utf8))
+            initial.append(keyBytes)
+            var hash = Data(SHA256.hash(data: initial))
+            for _ in 0..<511 {
+                var step = hash
+                step.append(keyBytes)
+                hash = Data(SHA256.hash(data: step))
+            }
+            let bytes = Array(hash)
+            var six: [String] = []
+            for g in 0..<6 {
+                let i = g * 5
+                let v: UInt64 =
+                    (UInt64(bytes[i % bytes.count]) << 32) |
+                    (UInt64(bytes[(i + 1) % bytes.count]) << 24) |
+                    (UInt64(bytes[(i + 2) % bytes.count]) << 16) |
+                    (UInt64(bytes[(i + 3) % bytes.count]) << 8) |
+                    UInt64(bytes[(i + 4) % bytes.count])
+                six.append(String(format: "%05llu", v % 100_000))
+            }
+            return (six, hash)
+        }
+
+        let (localGroups, localHash) = partyDigits(userId: cleanLocal, keyBytes: localWire)
+        let (peerGroups, peerHash) = partyDigits(userId: cleanPeer, keyBytes: peerWire)
+        let localFirst = cleanLocal <= cleanPeer
+        let firstUser = localFirst ? cleanLocal : cleanPeer
+        let secondUser = localFirst ? cleanPeer : cleanLocal
+        let orderedGroups = localFirst ? (localGroups + peerGroups) : (peerGroups + localGroups)
+
+        var combinedInput = Data()
+        if localFirst {
+            combinedInput.append(localHash)
+            combinedInput.append(peerHash)
+        } else {
+            combinedInput.append(peerHash)
+            combinedInput.append(localHash)
+        }
+        let digestHex = SHA256.hash(data: combinedInput).map { String(format: "%02x", $0) }.joined()
+        let qrPayload = "telefam-e2ee-v1:\(firstUser):\(secondUser):\(digestHex.prefix(48))"
+        return TelefamIosE2eeVerificationFingerprint(
+            localUserId: cleanLocal,
+            peerUserId: cleanPeer,
+            groups: orderedGroups,
+            fullDigits: orderedGroups.joined(separator: " "),
+            qrPayload: qrPayload,
+            digestHex: digestHex,
+            protocolLabel: "ECDH X25519"
+        )
+    }
+
     func compressAndEncrypt(peerPubB64: String, plaintext: String) -> (cipherB64: String, selfCipherB64: String)? {
         guard let plainData = plaintext.data(using: .utf8),
               let peerRaw = extractRaw32(fromB64: peerPubB64),
@@ -263,7 +335,50 @@ final class TelefamIosE2eeManager {
     }
 }
 
+struct TelefamIosChatReplyDraft: Equatable {
+    let messageId: String
+    let senderName: String
+    let previewText: String
+}
+
+struct TelefamIosE2eeVerificationFingerprint: Equatable {
+    let localUserId: String
+    let peerUserId: String
+    let groups: [String]
+    let fullDigits: String
+    let qrPayload: String
+    let digestHex: String
+    let protocolLabel: String
+
+    func matchesInput(_ raw: String) -> Bool {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+        if constantTimeEqual(Array(qrPayload.utf8), Array(cleaned.utf8)) { return true }
+        let expectedDigits = fullDigits.filter(\.isNumber)
+        let inputDigits = cleaned.filter(\.isNumber)
+        guard inputDigits.count >= 60 else { return false }
+        let prefixDigits = String(inputDigits.prefix(expectedDigits.count))
+        return constantTimeEqual(Array(expectedDigits.utf8), Array(prefixDigits.utf8))
+    }
+
+    private func constantTimeEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= a[i] ^ b[i] }
+        return diff == 0
+    }
+}
+
+enum TelefamIosE2eeVerificationResult: Equatable {
+    case loading
+    case notStarted
+    case ready(TelefamIosE2eeVerificationFingerprint)
+    case error(String)
+}
+
 enum TelefamIosChatVault {
+    private static let keychainService = "telefam.company.chat.vault"
+
     private static func dir() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -272,14 +387,58 @@ enum TelefamIosChatVault {
         return folder
     }
 
+    /// Preserves per-account encrypted caches on sign-out / account switch per policy.
     static func purgeAll() {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let folder = base.appendingPathComponent("TelefamChatVault", isDirectory: true)
-        try? FileManager.default.removeItem(at: folder)
+        // Intentionally retained per account until explicit local account deletion.
     }
 
-    private static func key(uid: String) -> SymmetricKey {
+    static func deleteAccountCache(uid: String) {
+        let clean = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let folder = dir()
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("chat_cache_\(clean).bin"))
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("e2ee_\(clean).bin"))
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: clean
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private static func getOrCreateKey(uid: String) -> SymmetricKey {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: uid,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data,
+           data.count == 32 {
+            return SymmetricKey(data: data)
+        }
+        var raw = Data(count: 32)
+        _ = raw.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: uid,
+            kSecValueData as String: raw,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        SecItemDelete([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: uid
+        ] as CFDictionary)
+        SecItemAdd(addQuery as CFDictionary, nil)
+        return SymmetricKey(data: raw)
+    }
+
+    private static func legacyKey(uid: String) -> SymmetricKey {
         let seed = "telefam-ios-chat-vault-v1|\(uid)|\(UIDevice.current.identifierForVendor?.uuidString ?? "ios")"
         let digest = SHA256.hash(data: Data(seed.utf8))
         return SymmetricKey(data: digest)
@@ -287,18 +446,74 @@ enum TelefamIosChatVault {
 
     static func writeEncrypted<T: Encodable>(_ obj: T, file: String, uid: String) {
         guard let plain = try? JSONEncoder().encode(obj),
-              let sealed = try? AES.GCM.seal(plain, using: key(uid: uid)),
+              let sealed = try? AES.GCM.seal(plain, using: getOrCreateKey(uid: uid)),
               let combined = sealed.combined else { return }
         let target = dir().appendingPathComponent(file)
-        try? combined.write(to: target, options: [.atomic, .completeFileProtection])
+        try? combined.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     static func readEncrypted<T: Decodable>(_ type: T.Type, file: String, uid: String) -> T? {
         let target = dir().appendingPathComponent(file)
         guard let data = try? Data(contentsOf: target),
-              let box = try? AES.GCM.SealedBox(combined: data),
-              let plain = try? AES.GCM.open(box, using: key(uid: uid)) else { return nil }
-        return try? JSONDecoder().decode(type, from: plain)
+              let box = try? AES.GCM.SealedBox(combined: data) else { return nil }
+        if let plain = try? AES.GCM.open(box, using: getOrCreateKey(uid: uid)),
+           let decoded = try? JSONDecoder().decode(type, from: plain) {
+            return decoded
+        }
+        if let plain = try? AES.GCM.open(box, using: legacyKey(uid: uid)),
+           let decoded = try? JSONDecoder().decode(type, from: plain) {
+            writeEncrypted(decoded, file: file, uid: uid)
+            return decoded
+        }
+        return nil
+    }
+}
+
+/// Requires Info.plist `BGTaskSchedulerPermittedIdentifiers`:
+/// - `telefam.company.sync.refresh`
+/// - `telefam.company.sync.processing`
+final class TelefamIosBackgroundSyncScheduler {
+    static let shared = TelefamIosBackgroundSyncScheduler()
+    static let refreshTaskId = "telefam.company.sync.refresh"
+    static let processingTaskId = "telefam.company.sync.processing"
+
+    weak var activeChatStore: TelefamIosChatStore?
+    private var registered = false
+
+    func registerTasks() {
+        guard !registered else { return }
+        registered = true
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.refreshTaskId, using: nil) { [weak self] task in
+            self?.handleTask(task)
+        }
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.processingTaskId, using: nil) { [weak self] task in
+            self?.handleTask(task)
+        }
+    }
+
+    func scheduleNext() {
+        let refresh = BGAppRefreshTaskRequest(identifier: Self.refreshTaskId)
+        refresh.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(refresh)
+
+        let processing = BGProcessingTaskRequest(identifier: Self.processingTaskId)
+        processing.requiresNetworkConnectivity = true
+        processing.earliestBeginDate = Date(timeIntervalSinceNow: 5 * 60)
+        try? BGTaskScheduler.shared.submit(processing)
+    }
+
+    private func handleTask(_ task: BGTask) {
+        scheduleNext()
+        let work = Task { @MainActor [weak self] in
+            if let store = self?.activeChatStore {
+                await store.runBackgroundFlush()
+            }
+            task.setTaskCompleted(success: true)
+        }
+        task.expirationHandler = {
+            work.cancel()
+            task.setTaskCompleted(success: false)
+        }
     }
 }
 
@@ -999,6 +1214,7 @@ final class TelefamIosChatStore: ObservableObject {
     @Published var viewOnceRemainingSec: Int = 0
     @Published var toastMessage: String? = nil
     @Published var activeCall: TelefamIosCallSession? = nil
+    @Published var replyingToMessage: TelefamIosChatReplyDraft? = nil
 
     private let baseURL: URL
     private let userIdProvider: () -> String
@@ -1029,10 +1245,12 @@ final class TelefamIosChatStore: ObservableObject {
     private var allFlags: [String: TelefamIosChatSecurityFlag] = [:]
     private var pendingOps: [String: TelefamIosPendingChatOp] = [:]
     private var peerKeys: [String: String] = [:]
+    private var peerIdentityKeys: [String: String] = [:]
     private var keysUploadedThisSession: Bool = false
     private var isWsConnected: Bool = false
     private var wsEpoch: Int = 0
     private var typingExpiryTasks: [String: Task<Void, Never>] = [:]
+    private var pathMonitor: NWPathMonitor?
 
     private var wsTask: URLSessionWebSocketTask?
     private var maintenanceTask: Task<Void, Never>?
@@ -1046,6 +1264,7 @@ final class TelefamIosChatStore: ObservableObject {
         var msgs: [TelefamIosChatMessage]
         var flags: [TelefamIosChatSecurityFlag]
         var ops: [TelefamIosPendingChatOp]
+        var peerIdentityKeys: [String: String]? = nil
     }
 
     init(
@@ -1075,6 +1294,7 @@ final class TelefamIosChatStore: ObservableObject {
     }
 
     deinit {
+        pathMonitor?.cancel()
         if let obs = screenshotObserver { NotificationCenter.default.removeObserver(obs) }
         wsTask?.cancel(with: .goingAway, reason: nil)
         maintenanceTask?.cancel()
@@ -1111,7 +1331,11 @@ final class TelefamIosChatStore: ObservableObject {
         allFlags = [:]
         pendingOps = [:]
         peerKeys = [:]
+        peerIdentityKeys = [:]
         typingModeByConv = [:]
+        replyingToMessage = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
         conversations = []
         archivedConversations = []
         activeConversationId = nil
@@ -1136,22 +1360,45 @@ final class TelefamIosChatStore: ObservableObject {
         detachForSignOut()
         attachedUserId = uid
         keysUploadedThisSession = false
+        TelefamIosBackgroundSyncScheduler.shared.activeChatStore = self
         e2ee = TelefamIosE2eeManager(ownerUserId: uid)
         if let snap = TelefamIosChatVault.readEncrypted(CacheSnapshot.self, file: "chat_cache_\(uid).bin", uid: uid) {
             allConvs = Dictionary(uniqueKeysWithValues: snap.convs.map { ($0.conversationId, $0) })
             allMsgs = Dictionary(uniqueKeysWithValues: snap.msgs.map { ($0.messageId, $0) })
             allFlags = Dictionary(uniqueKeysWithValues: snap.flags.map { ($0.flagId, $0) })
             pendingOps = Dictionary(uniqueKeysWithValues: snap.ops.map { ($0.opId, $0) })
+            peerIdentityKeys = snap.peerIdentityKeys ?? [:]
         }
         publishLists()
         connectWebSocket()
         startMaintenanceLoop()
+        startNetworkMonitor()
         Task {
             await ensureKeysUploaded(force: true)
             await refreshConversations(archived: false)
             await refreshConversations(archived: true)
             await flushOutbox()
             await syncActiveCallFromServer()
+        }
+    }
+
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            if path.status == .satisfied {
+                Task { @MainActor [weak self] in
+                    await self?.runBackgroundFlush()
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "telefam.company.ios.net"))
+        pathMonitor = monitor
+    }
+
+    func runBackgroundFlush() async {
+        await flushOutbox()
+        if let cid = activeConversationId {
+            await syncMessages(convId: cid)
         }
     }
 
@@ -1189,6 +1436,49 @@ final class TelefamIosChatStore: ObservableObject {
         activeConversationId = nil
         activeMessages = []
         activeSecurityFlags = []
+        replyingToMessage = nil
+    }
+
+    func startReply(message: TelefamIosChatMessage, senderName: String) {
+        let cleanSender = String(senderName.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        let rawPreview: String = switch message.messageType {
+        case "voice", "voice_once": "Voice message"
+        case "sticker": "Sticker"
+        case "gif": "GIF"
+        case "clip": "Clip"
+        case "star_gift": "Star gift"
+        default: parseTelefamIosReplyQuote(message.plainText)?.body ?? message.plainText
+        }
+        let cleanPreview = String(rawPreview.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        replyingToMessage = TelefamIosChatReplyDraft(
+            messageId: message.messageId,
+            senderName: cleanSender.isEmpty ? "Telefam" : cleanSender,
+            previewText: cleanPreview
+        )
+    }
+
+    func cancelReply() {
+        replyingToMessage = nil
+    }
+
+    func loadE2eeVerification(peerUserId: String) async -> TelefamIosE2eeVerificationResult {
+        guard let engine = e2ee else { return .error("Encryption session unavailable") }
+        let cleanPeer = peerUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLocal = attachedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPeer.isEmpty, !cleanLocal.isEmpty else { return .notStarted }
+        let hasMessages = allMsgs.values.contains { $0.senderUserId == cleanPeer || $0.recipientUserId == cleanPeer }
+        var identityKey = peerIdentityKeys[cleanPeer] ?? ""
+        if identityKey.isEmpty {
+            _ = await fetchPeerKey(peerUserId: cleanPeer, forceRefresh: true)
+            identityKey = peerIdentityKeys[cleanPeer] ?? peerKeys[cleanPeer] ?? ""
+        }
+        guard !identityKey.isEmpty else {
+            return hasMessages ? .error("Unable to load peer encryption key") : .notStarted
+        }
+        guard let fp = engine.computeSafetyVerification(localUserId: cleanLocal, peerUserId: cleanPeer, peerIdentityPubB64: identityKey) else {
+            return .error("Unable to compute safety number")
+        }
+        return .ready(fp)
     }
 
     func openDirectConversation(peerUserId: String, fullName: String, username: String, avatarUrl: String) async {
@@ -1228,7 +1518,16 @@ final class TelefamIosChatStore: ObservableObject {
     func sendText(convId: String, peerUserId: String, text: String, forwardedFrom: String = "") {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        sendEnvelope(convId: convId, peerUserId: peerUserId, type: "text", plainText: clean, forwardedFrom: forwardedFrom)
+        let payload: String
+        if let reply = replyingToMessage, forwardedFrom.isEmpty {
+            let s = String(reply.senderName.replacingOccurrences(of: "\n", with: " ").prefix(40))
+            let p = String(reply.previewText.replacingOccurrences(of: "\n", with: " ").prefix(120))
+            payload = "\(s)\n> \(p)\n\(clean)"
+        } else {
+            payload = clean
+        }
+        replyingToMessage = nil
+        sendEnvelope(convId: convId, peerUserId: peerUserId, type: "text", plainText: payload, forwardedFrom: forwardedFrom)
     }
 
     func sendGiflyMedia(convId: String, peerUserId: String, item: TelefamIosGiflyItem, type: String) {
@@ -1315,6 +1614,7 @@ final class TelefamIosChatStore: ObservableObject {
                     nextRetryAtMs: nowMs + 2000
                 )
                 saveCache()
+                TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
             }
         }
     }
@@ -1478,6 +1778,7 @@ final class TelefamIosChatStore: ObservableObject {
                 nextRetryAtMs: nowMs + 2500
             )
             saveCache()
+            TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
         }
     }
 
@@ -1494,7 +1795,18 @@ final class TelefamIosChatStore: ObservableObject {
             if activeConversationId == msg.conversationId { publishActiveMessages(msg.conversationId) }
             let enc = msg.messageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? msg.messageId
             let req = authorizedRequest(path: "v1/chat/messages/\(enc)", method: "DELETE", query: "mode=unsend")
-            _ = await perform(req)
+            if let (_, h) = await perform(req), (200...299).contains(h.statusCode) || h.statusCode == 404 { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            pendingOps["unsend_\(msg.messageId)"] = TelefamIosPendingChatOp(
+                opId: "unsend_\(msg.messageId)",
+                opKind: "unsend",
+                conversationId: msg.conversationId,
+                targetMessageId: msg.messageId,
+                payloadJson: "{}",
+                nextRetryAtMs: nowMs + 2500
+            )
+            saveCache()
+            TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
         }
     }
 
@@ -1508,7 +1820,18 @@ final class TelefamIosChatStore: ObservableObject {
         Task {
             let enc = msg.messageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? msg.messageId
             let req = authorizedRequest(path: "v1/chat/messages/\(enc)", method: "DELETE", query: "mode=self")
-            _ = await perform(req)
+            if let (_, h) = await perform(req), (200...299).contains(h.statusCode) || h.statusCode == 404 { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            pendingOps["del_self_\(msg.messageId)"] = TelefamIosPendingChatOp(
+                opId: "del_self_\(msg.messageId)",
+                opKind: "delete_self",
+                conversationId: msg.conversationId,
+                targetMessageId: msg.messageId,
+                payloadJson: "{}",
+                nextRetryAtMs: nowMs + 2500
+            )
+            saveCache()
+            TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
         }
     }
 
@@ -1597,7 +1920,19 @@ final class TelefamIosChatStore: ObservableObject {
         Task {
             guard let body = try? JSONSerialization.data(withJSONObject: ["conversation_ids": ids, "action": action]) else { return }
             let req = authorizedRequest(path: "v1/chat/conversations/batch-action", method: "POST", body: body)
-            _ = await perform(req)
+            if let (_, h) = await perform(req), (200...299).contains(h.statusCode) { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let opId = "batch_\(UUID().uuidString)"
+            pendingOps[opId] = TelefamIosPendingChatOp(
+                opId: opId,
+                opKind: "batch_conv",
+                conversationId: ids.first ?? "",
+                targetMessageId: action,
+                payloadJson: String(data: body, encoding: .utf8) ?? "{}",
+                nextRetryAtMs: nowMs + 2500
+            )
+            saveCache()
+            TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
         }
     }
 
@@ -1691,7 +2026,18 @@ final class TelefamIosChatStore: ObservableObject {
         Task {
             let enc = msg.messageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? msg.messageId
             let req = authorizedRequest(path: "v1/chat/messages/\(enc)/view-once/consume", method: "POST", body: Data("{}".utf8))
-            _ = await perform(req)
+            if let (_, h) = await perform(req), (200...299).contains(h.statusCode) || h.statusCode == 404 { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            pendingOps["consume_vo_\(msg.messageId)"] = TelefamIosPendingChatOp(
+                opId: "consume_vo_\(msg.messageId)",
+                opKind: "consume_view_once",
+                conversationId: msg.conversationId,
+                targetMessageId: msg.messageId,
+                payloadJson: "{}",
+                nextRetryAtMs: nowMs + 2500
+            )
+            saveCache()
+            TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
         }
     }
 
@@ -1726,6 +2072,8 @@ final class TelefamIosChatStore: ObservableObject {
             if let (_, h) = await perform(req), (200...299).contains(h.statusCode) {
                 allFlags[fid]?.isSynced = true
                 saveCache()
+            } else {
+                TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
             }
         }
     }
@@ -2297,6 +2645,15 @@ final class TelefamIosChatStore: ObservableObject {
 
     private func flushOutbox() async {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
+        for flag in allFlags.values where !flag.isSynced {
+            let enc = flag.conversationId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? flag.conversationId
+            if let body = try? JSONSerialization.data(withJSONObject: ["message_id": flag.messageId, "flag_type": flag.flagType, "details": flag.details]) {
+                let req = authorizedRequest(path: "v1/chat/conversations/\(enc)/flags", method: "POST", body: body)
+                if let (_, h) = await perform(req), (200...299).contains(h.statusCode) {
+                    allFlags[flag.flagId]?.isSynced = true
+                }
+            }
+        }
         for op in pendingOps.values where op.nextRetryAtMs <= now {
             let ok: Bool
             switch op.opKind {
@@ -2307,6 +2664,29 @@ final class TelefamIosChatStore: ObservableObject {
                     let enc = op.targetMessageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? op.targetMessageId
                     let req = authorizedRequest(path: "v1/chat/messages/\(enc)", method: "PATCH", body: body)
                     if let (_, h) = await perform(req), (200...299).contains(h.statusCode) { ok = true } else { ok = false }
+                } else { ok = true }
+            case "unsend":
+                let enc = op.targetMessageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? op.targetMessageId
+                let req = authorizedRequest(path: "v1/chat/messages/\(enc)", method: "DELETE", query: "mode=unsend")
+                if let (_, h) = await perform(req), (200...299).contains(h.statusCode) || h.statusCode == 404 { ok = true } else { ok = false }
+            case "delete_self":
+                let enc = op.targetMessageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? op.targetMessageId
+                let req = authorizedRequest(path: "v1/chat/messages/\(enc)", method: "DELETE", query: "mode=self")
+                if let (_, h) = await perform(req), (200...299).contains(h.statusCode) || h.statusCode == 404 { ok = true } else { ok = false }
+            case "consume_view_once":
+                let enc = op.targetMessageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? op.targetMessageId
+                let req = authorizedRequest(path: "v1/chat/messages/\(enc)/view-once/consume", method: "POST", body: Data("{}".utf8))
+                if let (_, h) = await perform(req), (200...299).contains(h.statusCode) || h.statusCode == 404 { ok = true } else { ok = false }
+            case "batch_conv":
+                if let body = op.payloadJson.data(using: .utf8) {
+                    let req = authorizedRequest(path: "v1/chat/conversations/batch-action", method: "POST", body: body)
+                    if let (_, h) = await perform(req), (200...299).contains(h.statusCode) { ok = true } else { ok = false }
+                } else { ok = true }
+            case "receipt":
+                if let body = op.payloadJson.data(using: .utf8) {
+                    let mEnc = op.targetMessageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? op.targetMessageId
+                    let req = authorizedRequest(path: "v1/chat/messages/\(mEnc)/receipt", method: "POST", body: body)
+                    if let (_, h) = await perform(req), (200...299).contains(h.statusCode) || h.statusCode == 404 { ok = true } else { ok = false }
                 } else { ok = true }
             default:
                 ok = true
@@ -2342,6 +2722,10 @@ final class TelefamIosChatStore: ObservableObject {
               let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let spk = m["signed_prekey_pub_b64"] as? String ?? ""
         let idp = m["identity_pub_b64"] as? String ?? ""
+        if !idp.isEmpty {
+            peerIdentityKeys[peerUserId] = idp
+            saveCache()
+        }
         let chosen = spk.isEmpty ? idp : spk
         if !chosen.isEmpty { peerKeys[peerUserId] = chosen }
         return chosen.isEmpty ? nil : chosen
@@ -2408,7 +2792,21 @@ final class TelefamIosChatStore: ObservableObject {
                         msg.deliveryStatus = st
                         if let body = try? JSONSerialization.data(withJSONObject: ["status": st]) {
                             let mEnc = msg.messageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? msg.messageId
-                            _ = await perform(authorizedRequest(path: "v1/chat/messages/\(mEnc)/receipt", method: "POST", body: body))
+                            let rReq = authorizedRequest(path: "v1/chat/messages/\(mEnc)/receipt", method: "POST", body: body)
+                            if let (_, rh) = await perform(rReq), (200...299).contains(rh.statusCode) {
+                                // delivered
+                            } else {
+                                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                                pendingOps["rcpt_\(msg.messageId)_\(st)"] = TelefamIosPendingChatOp(
+                                    opId: "rcpt_\(msg.messageId)_\(st)",
+                                    opKind: "receipt",
+                                    conversationId: convId,
+                                    targetMessageId: msg.messageId,
+                                    payloadJson: String(data: body, encoding: .utf8) ?? "{}",
+                                    nextRetryAtMs: nowMs + 2500
+                                )
+                                TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
+                            }
                         }
                     }
                 }
@@ -2679,7 +3077,8 @@ final class TelefamIosChatStore: ObservableObject {
             convs: Array(allConvs.values),
             msgs: Array(allMsgs.values),
             flags: Array(allFlags.values),
-            ops: Array(pendingOps.values)
+            ops: Array(pendingOps.values),
+            peerIdentityKeys: peerIdentityKeys
         )
         TelefamIosChatVault.writeEncrypted(snap, file: "chat_cache_\(attachedUserId).bin", uid: attachedUserId)
     }

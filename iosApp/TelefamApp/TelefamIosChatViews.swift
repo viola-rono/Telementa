@@ -9,7 +9,7 @@ private struct ChatSvgIcon: View {
         case back, search, phone, video, moreVertical, smiley, gift, paperclip
         case mic, send, play, pause, clock, checkSingle, checkDouble, shield
         case eyeOnce, archive, mute, trash, markUnread, block, forward, copy
-        case edit, undo, close, lock, speaker
+        case edit, undo, close, lock, speaker, reply, arrowDown
     }
 
     let kind: Kind
@@ -300,6 +300,23 @@ private struct ChatSvgIcon: View {
                 wave.move(to: CGPoint(x: w * 0.76, y: h * 0.24))
                 wave.addQuadCurve(to: CGPoint(x: w * 0.76, y: h * 0.76), control: CGPoint(x: w * 0.94, y: h * 0.50))
                 ctx.stroke(wave, with: .color(color), style: stroke)
+
+            case .reply:
+                var p = Path()
+                p.move(to: CGPoint(x: w * 0.44, y: h * 0.22))
+                p.addLine(to: CGPoint(x: w * 0.14, y: h * 0.46))
+                p.addLine(to: CGPoint(x: w * 0.44, y: h * 0.70))
+                p.move(to: CGPoint(x: w * 0.14, y: h * 0.46))
+                p.addLine(to: CGPoint(x: w * 0.64, y: h * 0.46))
+                p.addQuadCurve(to: CGPoint(x: w * 0.84, y: h * 0.76), control: CGPoint(x: w * 0.84, y: h * 0.46))
+                ctx.stroke(p, with: .color(color), style: stroke)
+
+            case .arrowDown:
+                var p = Path()
+                p.move(to: CGPoint(x: w * 0.22, y: h * 0.36))
+                p.addLine(to: CGPoint(x: w * 0.50, y: h * 0.66))
+                p.addLine(to: CGPoint(x: w * 0.78, y: h * 0.36))
+                ctx.stroke(p, with: .color(color), style: stroke)
             }
         }
         .frame(width: size, height: size)
@@ -978,6 +995,34 @@ struct TelefamIosChatsHostView: View {
 
 // MARK: - 1-on-1 Chat Detail Screen
 
+struct TelefamIosParsedReplyQuote: Equatable {
+    let senderName: String
+    let previewText: String
+    let body: String
+}
+
+func parseTelefamIosReplyQuote(_ raw: String) -> TelefamIosParsedReplyQuote? {
+    let lines = raw.components(separatedBy: "\n")
+    guard lines.count >= 3 else { return nil }
+    let sender = lines[0].trimmingCharacters(in: .whitespacesAndNewlines)
+    let quoteLine = lines[1]
+    guard !sender.isEmpty, quoteLine.hasPrefix("> ") else { return nil }
+    let preview = String(quoteLine.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+    let body = lines.dropFirst(2).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !preview.isEmpty, !body.isEmpty else { return nil }
+    return TelefamIosParsedReplyQuote(senderName: sender, previewText: preview, body: body)
+}
+
+private struct TelefamChatScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+private struct TelefamChatBottomMarkerKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct TelefamIosOneOnOneChatView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var chatStore: TelefamIosChatStore
@@ -997,6 +1042,11 @@ struct TelefamIosOneOnOneChatView: View {
     @State private var showGiflyPicker: Bool = false
     @State private var forwardingMsg: TelefamIosChatMessage? = nil
     @State private var showVaultSheet: Bool = false
+    @State private var showVerifyE2ee: Bool = false
+    @State private var verifyState: TelefamIosE2eeVerificationResult = .loading
+    @State private var scrollOffset: CGFloat = 0
+    @State private var showScrollToBottom: Bool = false
+    @State private var viewportHeight: CGFloat = 600
     @State private var isRecordingVoice: Bool = false
     @State private var recordElapsedSec: Int = 0
     @State private var recordTimer: Task<Void, Never>? = nil
@@ -1017,58 +1067,142 @@ struct TelefamIosOneOnOneChatView: View {
             VStack(spacing: 0) {
                 floatingHeader
 
-                if !chatStore.activeSecurityFlags.isEmpty {
-                    securityFlagBanner(chatStore.activeSecurityFlags[0])
-                }
-
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 8) {
-                            if chatStore.activeMessages.isEmpty {
-                                greetingEmptyCard
-                                    .padding(.top, 72)
-                            } else {
-                                Color.clear.frame(height: 6)
-                                ForEach(chatStore.activeMessages) { msg in
-                                    let isOwn = msg.senderUserId == chatStore.currentUserId
-                                    let isDissolving = chatStore.dissolvingIds.contains(msg.messageId)
-                                    MessageBubbleRow(
-                                        msg: msg,
-                                        isOwn: isOwn,
-                                        isDissolving: isDissolving,
-                                        isPlaying: chatStore.playingMessageId == msg.messageId,
-                                        bubble: bubble,
-                                        peerAvatarUrl: conversation.peerAvatarUrl,
-                                        peerName: conversation.peerFullName,
-                                        permissions: conversation.permissions,
-                                        chatStore: chatStore,
-                                        onPlayVoice: { chatStore.toggleVoicePlayback(msg) },
-                                        onCopy: {
-                                            UIPasteboard.general.string = msg.plainText
-                                            chatStore.showToast("Copied")
-                                        },
-                                        onForward: { forwardingMsg = msg },
-                                        onEdit: {
-                                            editingMsg = msg
-                                            draftText = msg.plainText
-                                        },
-                                        onUnsend: { chatStore.unsendMessage(msg) },
-                                        onDeleteForSelf: { chatStore.deleteForSelf(msg) }
+                    ZStack(alignment: .bottomTrailing) {
+                        ScrollView {
+                            LazyVStack(spacing: 4) {
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: TelefamChatScrollOffsetKey.self,
+                                        value: geo.frame(in: .named("chatScroll")).minY
                                     )
-                                    .id(msg.messageId)
+                                }
+                                .frame(height: 0)
+
+                                if chatStore.activeMessages.isEmpty {
+                                    greetingEmptyCard
+                                        .padding(.top, 72)
+                                } else {
+                                    Color.clear.frame(height: 4)
+                                    ForEach(Array(chatStore.activeMessages.enumerated()), id: \.element.messageId) { idx, msg in
+                                        let isOwn = msg.senderUserId == chatStore.currentUserId
+                                        let isDissolving = chatStore.dissolvingIds.contains(msg.messageId)
+                                        let scrollShift = abs(scrollOffset / 420.0) + Double(idx) * 0.14
+                                        MessageBubbleRow(
+                                            msg: msg,
+                                            isOwn: isOwn,
+                                            isDissolving: isDissolving,
+                                            isPlaying: chatStore.playingMessageId == msg.messageId,
+                                            bubble: bubble,
+                                            colorShift: scrollShift.truncatingRemainder(dividingBy: 1.0),
+                                            peerAvatarUrl: conversation.peerAvatarUrl,
+                                            peerName: conversation.peerFullName,
+                                            permissions: conversation.permissions,
+                                            chatStore: chatStore,
+                                            onPlayVoice: { chatStore.toggleVoicePlayback(msg) },
+                                            onCopy: {
+                                                let body = parseTelefamIosReplyQuote(msg.plainText)?.body ?? msg.plainText
+                                                UIPasteboard.general.string = body
+                                                chatStore.showToast("Copied")
+                                            },
+                                            onReply: {
+                                                let sender = isOwn ? "You" : (conversation.peerFullName.isEmpty ? conversation.peerUsername : conversation.peerFullName)
+                                                chatStore.startReply(message: msg, senderName: sender)
+                                            },
+                                            onForward: { forwardingMsg = msg },
+                                            onEdit: {
+                                                editingMsg = msg
+                                                draftText = parseTelefamIosReplyQuote(msg.plainText)?.body ?? msg.plainText
+                                            },
+                                            onUnsend: { chatStore.unsendMessage(msg) },
+                                            onDeleteForSelf: { chatStore.deleteForSelf(msg) }
+                                        )
+                                        .id(msg.messageId)
+                                    }
+                                    GeometryReader { geo in
+                                        Color.clear.preference(
+                                            key: TelefamChatBottomMarkerKey.self,
+                                            value: geo.frame(in: .named("chatScroll")).maxY
+                                        )
+                                    }
+                                    .frame(height: 1)
+                                    .id("chat_bottom_anchor")
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 10)
+                        }
+                        .coordinateSpace(name: "chatScroll")
+                        .background(
+                            GeometryReader { vp in
+                                Color.clear.onAppear { viewportHeight = vp.size.height }
+                                    .onChange(of: vp.size.height) { viewportHeight = $0 }
+                            }
+                        )
+                        .onPreferenceChange(TelefamChatScrollOffsetKey.self) { val in
+                            scrollOffset = val
+                        }
+                        .onPreferenceChange(TelefamChatBottomMarkerKey.self) { maxY in
+                            let awayFromBottom = maxY > (viewportHeight + 90)
+                            if awayFromBottom != showScrollToBottom {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    showScrollToBottom = awayFromBottom
                                 }
                             }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
-                    }
-                    .onChange(of: chatStore.activeMessages.count) { _ in
-                        if let last = chatStore.activeMessages.last {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(last.messageId, anchor: .bottom)
+                        .onChange(of: chatStore.activeMessages.count) { _ in
+                            if let last = chatStore.activeMessages.last {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(last.messageId, anchor: .bottom)
+                                }
                             }
                         }
+
+                        if showScrollToBottom && !chatStore.activeMessages.isEmpty {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.22)) {
+                                    proxy.scrollTo("chat_bottom_anchor", anchor: .bottom)
+                                }
+                            } label: {
+                                ChatSvgIcon(kind: .arrowDown, color: colorScheme == .dark ? .white : .primary, size: 18)
+                                    .frame(width: 40, height: 40)
+                                    .background((colorScheme == .dark ? Color.black : Color.white).opacity(0.84))
+                                    .clipShape(Circle())
+                                    .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 0.8))
+                            }
+                            .padding(.trailing, 14)
+                            .padding(.bottom, 10)
+                            .transition(.scale.combined(with: .opacity))
+                        }
                     }
+                }
+
+                if let reply = chatStore.replyingToMessage, editingMsg == nil {
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(accentColor)
+                            .frame(width: 3, height: 28)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(reply.senderName)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(accentColor)
+                                .lineLimit(1)
+                            Text(reply.previewText)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            chatStore.cancelReply()
+                        } label: {
+                            ChatSvgIcon(kind: .close, color: .secondary, size: 14)
+                                .frame(width: 32, height: 32)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background((colorScheme == .dark ? Color.black : Color.white).opacity(0.88))
                 }
 
                 if let editTarget = editingMsg {
@@ -1121,6 +1255,24 @@ struct TelefamIosOneOnOneChatView: View {
         }
         .sheet(isPresented: $showVaultSheet) {
             SharedMediaVaultSheet(messages: chatStore.activeMessages, accentColor: accentColor)
+        }
+        .sheet(isPresented: $showVerifyE2ee) {
+            TelefamIosVerifyE2eeView(
+                peerName: conversation.peerFullName.isEmpty ? conversation.peerUsername : conversation.peerFullName,
+                state: verifyState,
+                accentColor: accentColor,
+                onRetry: {
+                    Task {
+                        verifyState = .loading
+                        verifyState = await chatStore.loadE2eeVerification(peerUserId: conversation.peerUserId)
+                    }
+                },
+                onToast: { chatStore.showToast($0) }
+            )
+            .task {
+                verifyState = .loading
+                verifyState = await chatStore.loadE2eeVerification(peerUserId: conversation.peerUserId)
+            }
         }
     }
 
@@ -1210,6 +1362,7 @@ struct TelefamIosOneOnOneChatView: View {
                         chatStore.batchAction([conversation.conversationId], action: conversation.isMuted ? "unmute" : "mute")
                     }
                     Button("Privacy & Themes") { onOpenPrivacy() }
+                    Button("Verify E2EE") { showVerifyE2ee = true }
                     if conversation.permissions.isBlocked {
                         Button("Unblock User") {
                             chatStore.unblockPeer(convId: conversation.conversationId, peerUserId: conversation.peerUserId)
@@ -1599,23 +1752,34 @@ private struct MessageBubbleRow: View {
     let isDissolving: Bool
     let isPlaying: Bool
     let bubble: TelefamChatBubbleColorOption
+    var colorShift: Double = 0
     let peerAvatarUrl: String
     let peerName: String
     let permissions: TelefamIosChatCapabilities
     let chatStore: TelefamIosChatStore
     let onPlayVoice: () -> Void
     let onCopy: () -> Void
+    let onReply: () -> Void
     let onForward: () -> Void
     let onEdit: () -> Void
     let onUnsend: () -> Void
     let onDeleteForSelf: () -> Void
 
     @State private var expanded: Bool = false
+    @State private var swipeOffset: CGFloat = 0
+    @State private var hapticFired: Bool = false
 
     private var ownGradient: LinearGradient {
-        let s = TelefamChatPrivacyCatalog.color(colorScheme == .dark ? bubble.darkStartHex : bubble.lightStartHex)
-        let e = TelefamChatPrivacyCatalog.color(colorScheme == .dark ? bubble.darkEndHex : bubble.lightEndHex)
-        return LinearGradient(colors: [s, e], startPoint: .leading, endPoint: .trailing)
+        let sHex = colorScheme == .dark ? bubble.darkStartHex : bubble.lightStartHex
+        let eHex = colorScheme == .dark ? bubble.darkEndHex : bubble.lightEndHex
+        let sCol = TelefamChatPrivacyCatalog.color(sHex)
+        let eCol = TelefamChatPrivacyCatalog.color(eHex)
+        let shiftedStart = sCol.opacity(0.92 + 0.08 * sin(colorShift * .pi * 2))
+        return LinearGradient(
+            colors: colorShift > 0.5 ? [eCol, shiftedStart] : [shiftedStart, eCol],
+            startPoint: UnitPoint(x: 0.0 + colorShift * 0.35, y: 0),
+            endPoint: UnitPoint(x: 1.0 - colorShift * 0.25, y: 1)
+        )
     }
 
     private var peerFill: Color {
@@ -1632,34 +1796,78 @@ private struct MessageBubbleRow: View {
         return colorScheme == .dark ? .white.opacity(0.62) : Color.black.opacity(0.55)
     }
 
+    private var accentStart: Color {
+        TelefamChatPrivacyCatalog.color(colorScheme == .dark ? bubble.darkStartHex : bubble.lightStartHex)
+    }
+
+    private var parsedQuote: TelefamIosParsedReplyQuote? {
+        msg.messageType == "text" ? parseTelefamIosReplyQuote(msg.plainText) : nil
+    }
+
     var body: some View {
         HStack {
             if isOwn { Spacer(minLength: 48) }
 
-            ZStack {
-                if msg.messageType == "star_gift" {
-                    TelefamIosStarGiftBubble(
-                        msg: msg,
-                        isOwn: isOwn,
-                        peerAvatarUrl: peerAvatarUrl,
-                        peerName: peerName,
-                        showReadReceipts: permissions.showReadReceipts,
-                        chatStore: chatStore
-                    )
-                } else if msg.messageType == "sticker" || msg.messageType == "gif" || msg.messageType == "clip" {
-                    mediaMessageContent
-                } else {
-                    bubbleMessageContent
+            ZStack(alignment: .leading) {
+                if swipeOffset > 12 {
+                    ChatSvgIcon(kind: .reply, color: accentStart.opacity(min(1, swipeOffset / 52)), size: 17)
+                        .padding(.leading, -28)
                 }
+                ZStack {
+                    if msg.messageType == "star_gift" {
+                        TelefamIosStarGiftBubble(
+                            msg: msg,
+                            isOwn: isOwn,
+                            peerAvatarUrl: peerAvatarUrl,
+                            peerName: peerName,
+                            showReadReceipts: permissions.showReadReceipts,
+                            chatStore: chatStore
+                        )
+                    } else if msg.messageType == "sticker" || msg.messageType == "gif" || msg.messageType == "clip" {
+                        mediaMessageContent
+                    } else {
+                        bubbleMessageContent
+                    }
 
-                if isDissolving {
-                    SparkleDissolveOverlay(color: TelefamChatPrivacyCatalog.color(bubble.darkEndHex))
+                    if isDissolving {
+                        SparkleDissolveOverlay(color: TelefamChatPrivacyCatalog.color(bubble.darkEndHex))
+                    }
                 }
+                .offset(x: swipeOffset)
+                .gesture(
+                    DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                        .onChanged { value in
+                            guard msg.messageType != "voice_once" else { return }
+                            let dx = value.translation.width
+                            let dy = abs(value.translation.height)
+                            guard dx > 0, dx > dy * 1.4 else { return }
+                            swipeOffset = min(68, dx * 0.65)
+                            if swipeOffset >= 44 && !hapticFired {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                hapticFired = true
+                            }
+                        }
+                        .onEnded { _ in
+                            let shouldReply = swipeOffset >= 44
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                                swipeOffset = 0
+                            }
+                            hapticFired = false
+                            if shouldReply { onReply() }
+                        }
+                )
             }
             .opacity(isDissolving ? 0.18 : 1.0)
             .scaleEffect(isDissolving ? 0.88 : 1.0)
             .animation(.easeOut(duration: 0.38), value: isDissolving)
             .contextMenu {
+                if msg.messageType != "voice_once" {
+                    Button {
+                        onReply()
+                    } label: {
+                        Label("Reply", systemImage: "arrowshape.turn.up.left")
+                    }
+                }
                 if permissions.canCopyMessages && !msg.plainText.isEmpty && (msg.messageType == "text") {
                     Button {
                         onCopy()
@@ -1729,14 +1937,36 @@ private struct MessageBubbleRow: View {
     }
 
     private var bubbleMessageContent: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 3) {
             if !msg.forwardedFromUserId.isEmpty {
                 HStack(spacing: 4) {
-                    ChatSvgIcon(kind: .forward, color: subInk, size: 12)
+                    ChatSvgIcon(kind: .forward, color: subInk, size: 11)
                     Text("Forwarded")
-                        .font(.system(size: 11.5, weight: .medium).italic())
+                        .font(.system(size: 10.5, weight: .medium).italic())
                         .foregroundColor(subInk)
                 }
+            }
+
+            if let quote = parsedQuote {
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(isOwn ? Color.white : accentStart)
+                        .frame(width: 2.5, height: 26)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(quote.senderName)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(isOwn ? .white : accentStart)
+                            .lineLimit(1)
+                        Text(quote.previewText)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(textInk.opacity(0.82))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(isOwn ? Color.black.opacity(0.16) : accentStart.opacity(0.11))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             if msg.messageType == "voice" || msg.messageType == "voice_once" {
@@ -1745,14 +1975,14 @@ private struct MessageBubbleRow: View {
                 decoratedTextContent
             }
 
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 if msg.editedAtMs > 0 {
                     Text("edited")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 9.5))
                         .foregroundColor(subInk)
                 }
                 Text(formatCompactChatTime(msg.createdAtMs))
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 10))
                     .foregroundColor(subInk)
                 if isOwn {
                     DeliveryTickBadge(
@@ -1767,13 +1997,13 @@ private struct MessageBubbleRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5.5)
         .background {
             if isOwn {
-                RoundedRectangle(cornerRadius: 17).fill(ownGradient)
+                RoundedRectangle(cornerRadius: 16).fill(ownGradient)
             } else {
-                RoundedRectangle(cornerRadius: 17).fill(peerFill)
+                RoundedRectangle(cornerRadius: 16).fill(peerFill)
             }
         }
     }
@@ -1781,30 +2011,43 @@ private struct MessageBubbleRow: View {
     private var voiceRowContent: some View {
         let isOnce = msg.messageType == "voice_once"
         let lockedForSender = isOnce && isOwn
-        return HStack(spacing: 10) {
+        let totalSec = max(1, Int((msg.voiceDurationMs + 500) / 1000))
+        let mmSs = String(format: "%d:%02d", totalSec / 60, totalSec % 60)
+        return HStack(spacing: 9) {
             Button {
                 if !lockedForSender { onPlayVoice() }
             } label: {
                 ZStack {
                     if isOnce {
-                        ChatSvgIcon(kind: .eyeOnce, color: textInk, size: 28)
+                        ChatSvgIcon(kind: .eyeOnce, color: textInk, size: 24)
                     } else {
                         Circle()
                             .fill(isOwn ? Color.white.opacity(0.22) : Color.black.opacity(0.08))
-                            .frame(width: 36, height: 36)
-                        ChatSvgIcon(kind: isPlaying ? .pause : .play, color: textInk, size: 16)
+                            .frame(width: 34, height: 34)
+                        ChatSvgIcon(kind: isPlaying ? .pause : .play, color: textInk, size: 14)
                     }
                 }
-                .frame(width: 40, height: 40)
+                .frame(width: 36, height: 36)
             }
             .disabled(lockedForSender)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(isOnce ? (isOwn ? "Sent view-once voice" : "Tap to listen once") : "Voice message")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(textInk)
-                Text(String(format: "%.1fs", max(0.3, Double(msg.voiceDurationMs) / 1000.0)) + (msg.viewOnceTtlSec > 0 ? "  ·  \(msg.viewOnceTtlSec)s timer" : ""))
-                    .font(.system(size: 11.5))
+                TimelineView(.animation(minimumInterval: 0.08, paused: !isPlaying)) { timeline in
+                    let phase = timeline.date.timeIntervalSinceReferenceDate * 5.2
+                    HStack(spacing: 2.5) {
+                        ForEach(0..<16, id: \.self) { i in
+                            let base = 0.28 + 0.52 * ((sin(Double(i) * 1.15 + 0.6) + 1.0) * 0.5)
+                            let factor = isPlaying ? (0.55 + 0.45 * sin(phase + Double(i) * 0.65)) : 1.0
+                            let h = max(3.5, min(17.0, 17.0 * base * factor))
+                            Capsule()
+                                .fill((isOwn ? Color.white : accentStart).opacity(isPlaying ? 0.95 : 0.72))
+                                .frame(width: 2.5, height: h)
+                        }
+                    }
+                    .frame(height: 18)
+                }
+                Text(isPlaying ? "Playing · \(mmSs)" : (isOnce ? (msg.viewOnceTtlSec > 0 ? "Once · \(msg.viewOnceTtlSec)s" : "Once") : mmSs))
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundColor(subInk)
             }
         }
@@ -1812,9 +2055,9 @@ private struct MessageBubbleRow: View {
 
     @ViewBuilder
     private var decoratedTextContent: some View {
-        let raw = msg.plainText
+        let raw = parsedQuote?.body ?? msg.plainText
         let lines = raw.components(separatedBy: .newlines)
-        let hasDecoratedHeader = lines.count >= 2 && lines[0].count <= 48 && lines.dropFirst().contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+        let hasDecoratedHeader = parsedQuote == nil && lines.count >= 2 && lines[0].count <= 48 && lines.dropFirst().contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
         let needsCollapse = raw.count > 280
         let shownBody: String = {
             if hasDecoratedHeader {
@@ -1827,19 +2070,19 @@ private struct MessageBubbleRow: View {
             }
         }()
 
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             if hasDecoratedHeader {
                 HStack(spacing: 6) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(isOwn ? Color.white.opacity(0.75) : TelefamPalette.crimson)
-                        .frame(width: 3, height: 15)
+                        .frame(width: 3, height: 14)
                     Text(lines[0])
-                        .font(.system(size: 15.5, weight: .bold))
+                        .font(.system(size: 14.5, weight: .bold))
                         .foregroundColor(textInk)
                 }
             }
             Text(shownBody)
-                .font(.body)
+                .font(.system(size: 14.5))
                 .foregroundColor(textInk)
 
             if needsCollapse {
@@ -1847,10 +2090,10 @@ private struct MessageBubbleRow: View {
                     expanded.toggle()
                 } label: {
                     Text(expanded ? "Read less" : "Read more")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 12.5, weight: .bold))
                         .foregroundColor(isOwn ? .white.opacity(0.92) : TelefamPalette.crimson)
                 }
-                .padding(.top, 2)
+                .padding(.top, 1)
             }
         }
     }

@@ -827,7 +827,6 @@ final class TelefamIosSessionStore: ObservableObject {
         for key in [Keys.userId, Keys.sessionToken, Keys.refreshToken, Keys.profileCompleted, Keys.email, Keys.fullName, Keys.username, Keys.phoneDisplay, Keys.location, Keys.bio, Keys.countryIso] {
             TelefamIosKeychainVault.delete(key: key)
         }
-        TelefamIosChatVault.purgeAll()
         TelefamIosModerationVault.purgeAll()
         latestModerationSnapshot = nil
         if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
@@ -1407,7 +1406,6 @@ final class TelefamIosSessionStore: ObservableObject {
             location = ""
             bio = ""
             countryIso = ""
-            TelefamIosChatVault.purgeAll()
             TelefamIosModerationVault.purgeAll()
             latestModerationSnapshot = nil
             URLCache.shared.removeAllCachedResponses()

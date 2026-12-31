@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.MarkEmailUnread
 import androidx.compose.material.icons.outlined.Shield
@@ -118,6 +119,7 @@ fun ChatsBrandTopHeader(
   onOpenArchivedChats: () -> Unit = {},
   onOpenMessageRequests: () -> Unit = {},
   onOpenChatPrivacy: () -> Unit = {},
+  onOpenCreateChannel: () -> Unit = {},
   onSettingsClick: () -> Unit = onOpenChatPrivacy,
 ) {
   val isDark = LocalTelefamDarkTheme.current
@@ -199,6 +201,15 @@ fun ChatsBrandTopHeader(
           .background(menuBg)
           .testTag("chats_more_dropdown"),
       ) {
+        DropdownMenuItem(
+          text = { Text(stringResource(R.string.channel_create_title), color = iconTint, fontWeight = FontWeight.Medium) },
+          leadingIcon = { Icon(Icons.Outlined.Campaign, contentDescription = null, tint = TelefamCrimsonBright, modifier = Modifier.size(20.dp)) },
+          onClick = {
+            menuExpanded = false
+            onOpenCreateChannel()
+          },
+          modifier = Modifier.testTag("chats_menu_create_channel"),
+        )
         DropdownMenuItem(
           text = { Text("Archived Chats", color = iconTint, fontWeight = FontWeight.Medium) },
           leadingIcon = { Icon(Icons.Outlined.Archive, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp)) },

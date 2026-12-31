@@ -24,7 +24,10 @@ import telefam.company.chat.ChatWebSocketClient
 import telefam.company.chat.ChatWsIncomingEvent
 import telefam.company.chat.PeerBundleInput
 import telefam.company.chat.SignalE2eeManager
+import telefam.company.chat.TelefamAccountChatSnapshot
+import telefam.company.chat.TelefamPerAccountCacheVault
 import telefam.company.core.AdaptiveStreamSelector
+import telefam.company.sync.TelefamBackgroundSyncScheduler
 import telefam.company.data.local.ChatConversationEntity
 import telefam.company.data.local.ChatMessageEntity
 import telefam.company.data.local.ChatSecurityFlagEntity
@@ -97,6 +100,8 @@ class TelefamChatRepository(
   val wsEvents: SharedFlow<ChatWsIncomingEvent> = wsClient.events
 
   private val uploadedBundleUsersThisSession = Collections.synchronizedSet(mutableSetOf<String>())
+  private val deltaCursors = java.util.concurrent.ConcurrentHashMap<String, Long>()
+  private val restoredVaultUsers = Collections.synchronizedSet(mutableSetOf<String>())
 
   @Volatile
   var activeOpenConversationId: String? = null
@@ -146,9 +151,49 @@ class TelefamChatRepository(
     wsClient.disconnect()
   }
 
-  suspend fun resetAllStateOnSignOut() {
+  suspend fun persistAccountVaultSnapshot(userId: String) = withContext(Dispatchers.IO) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) return@withContext
+    val snapshot = TelefamAccountChatSnapshot(
+      conversations = dao.getAllConversations(),
+      messages = dao.getAllChatMessages(),
+      securityFlags = dao.getAllSecurityFlags(),
+      pendingOps = dao.getAllPendingChatOps(),
+      deltaCursors = deltaCursors.toMap(),
+    )
+    TelefamPerAccountCacheVault.saveSnapshot(appContext, cleanUid, snapshot)
+  }
+
+  suspend fun restoreAccountVaultSnapshotIfNeeded(userId: String) = withContext(Dispatchers.IO) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank() || restoredVaultUsers.contains(cleanUid)) return@withContext
+    restoredVaultUsers.add(cleanUid)
+    val snapshot = TelefamPerAccountCacheVault.loadSnapshot(appContext, cleanUid) ?: return@withContext
+    if (snapshot.conversations.isNotEmpty()) dao.upsertConversations(snapshot.conversations)
+    if (snapshot.messages.isNotEmpty()) dao.upsertChatMessages(snapshot.messages)
+    if (snapshot.securityFlags.isNotEmpty()) dao.upsertSecurityFlags(snapshot.securityFlags)
+    if (snapshot.pendingOps.isNotEmpty()) dao.upsertChatOps(snapshot.pendingOps)
+    deltaCursors.putAll(snapshot.deltaCursors)
+  }
+
+  suspend fun deleteLocalAccountCache(userId: String) = withContext(Dispatchers.IO) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) return@withContext
+    restoredVaultUsers.remove(cleanUid)
+    TelefamPerAccountCacheVault.deleteAccountCache(appContext, cleanUid)
+  }
+
+  suspend fun resetAllStateOnSignOut(preserveVaultCache: Boolean = true) {
+    val activeUid = identityStore.sessionFlow.first().userId.orEmpty().trim()
+    if (preserveVaultCache && activeUid.isNotBlank()) {
+      runCatching { persistAccountVaultSnapshot(activeUid) }
+    } else if (!preserveVaultCache && activeUid.isNotBlank()) {
+      runCatching { deleteLocalAccountCache(activeUid) }
+    }
     activeOpenConversationId = null
     uploadedBundleUsersThisSession.clear()
+    deltaCursors.clear()
+    restoredVaultUsers.clear()
     wsClient.disconnect()
     signalMutex.withLock {
       signalManager = null
@@ -311,11 +356,14 @@ class TelefamChatRepository(
   }
 
   suspend fun refreshConversations(): List<ChatConversationEntity> = withContext(Dispatchers.IO) {
-    val local = dao.getAllActiveConversations()
-    val api = apiService ?: return@withContext local
     val session = identityStore.sessionFlow.first()
     val token = session.accessToken.orEmpty()
     val ownerUid = session.userId.orEmpty()
+    if (ownerUid.isNotBlank()) {
+      restoreAccountVaultSnapshotIfNeeded(ownerUid)
+    }
+    val local = dao.getAllActiveConversations()
+    val api = apiService ?: return@withContext local
     if (token.isBlank() || ownerUid.isBlank()) return@withContext local
 
     val engine = ensureSignalEngineReady(true)
@@ -498,7 +546,13 @@ class TelefamChatRepository(
 
     val engine = ensureSignalEngineReady(true)
     val fp = deviceFingerprintProvider()
-    val resp = runCatching { api.listChatMessages("Bearer $token", fp, cleanId) }.getOrNull() ?: return@withContext
+    val existingLocalMsgs = dao.getMessagesForConversation(cleanId)
+    val computedCursor = existingLocalMsgs
+      .filter { it.syncState == "synced" }
+      .maxOfOrNull { maxOf(it.createdAtMs, it.editedAtMs) } ?: 0L
+    val cachedCursor = deltaCursors[cleanId] ?: 0L
+    val sinceMs = maxOf(computedCursor, cachedCursor).takeIf { it > 0L }
+    val resp = runCatching { api.listChatMessages("Bearer $token", fp, cleanId, sinceMs) }.getOrNull() ?: return@withContext
     val body = resp.body()
     if (!resp.isSuccessful || body == null || !body.success) return@withContext
 
@@ -511,14 +565,15 @@ class TelefamChatRepository(
       ensurePeerSignalSession(engine ?: return@withContext, ownerUid, convDto.peerUserId)
     }
 
+    val isDeltaResponse = body.isDelta || sinceMs != null
     val localMsgs = dao.getMessagesForConversation(cleanId)
     val localById = localMsgs.associateBy { it.messageId }
     val localByClientOpId = localMsgs.filter { it.clientOpId.isNotBlank() }.associateBy { it.clientOpId }
     val remoteIds = body.messages.map { it.messageId }.toSet()
     val remoteClientOpIds = body.messages.mapNotNull { it.clientOpId.takeIf { op -> op.isNotBlank() } }.toSet()
-    // Remove synced messages deleted remotely AND pending local stubs whose clientOpId is now confirmed on server
+    // On delta responses never prune older synced messages; always prune confirmed local pending stubs.
     localMsgs.filter {
-      (it.syncState == "synced" && !remoteIds.contains(it.messageId)) ||
+      (!isDeltaResponse && it.syncState == "synced" && !remoteIds.contains(it.messageId)) ||
         (it.syncState != "synced" && it.clientOpId.isNotBlank() && remoteClientOpIds.contains(it.clientOpId))
     }.forEach { removed ->
       if (removed.syncState == "synced") {
@@ -537,9 +592,11 @@ class TelefamChatRepository(
     }
     if (updatedMessages.isNotEmpty()) {
       dao.upsertChatMessages(updatedMessages)
-      val latest = updatedMessages.last()
+      val maxMsgTs = updatedMessages.maxOf { maxOf(it.createdAtMs, it.editedAtMs) }
+      deltaCursors[cleanId] = maxOf(deltaCursors[cleanId] ?: 0L, maxMsgTs, body.serverEpochMs)
+      val latest = updatedMessages.maxByOrNull { it.createdAtMs }!!
       val conv = dao.getConversation(cleanId)
-      if (conv != null) {
+      if (conv != null && latest.createdAtMs >= conv.lastMessageAtMs) {
         dao.upsertConversation(
           conv.copy(
             lastMessageId = latest.messageId,
@@ -554,20 +611,44 @@ class TelefamChatRepository(
         )
       }
       val showReceipts = conv?.showReadReceipts ?: true
-      if (isActivelyOpen && showReceipts) {
-        updatedMessages.filter { it.senderUserId != ownerUid && it.deliveryStatus != "seen" }.forEach { incoming ->
-          runCatching { api.sendChatReceipt("Bearer $token", fp, incoming.messageId, ChatReceiptRequestDto("seen")) }
-        }
+      val receiptCandidates = if (isActivelyOpen && showReceipts) {
+        updatedMessages.filter { it.senderUserId != ownerUid && it.deliveryStatus != "seen" }.map { it to "seen" }
       } else {
-        updatedMessages.filter { it.senderUserId != ownerUid && it.deliveryStatus == "sent" }.forEach { incoming ->
-          runCatching { api.sendChatReceipt("Bearer $token", fp, incoming.messageId, ChatReceiptRequestDto("delivered")) }
+        updatedMessages.filter { it.senderUserId != ownerUid && it.deliveryStatus == "sent" }.map { it to "delivered" }
+      }
+      var queuedReceipt = false
+      receiptCandidates.forEach { (incoming, targetStatus) ->
+        val rResp = runCatching {
+          api.sendChatReceipt("Bearer $token", fp, incoming.messageId, ChatReceiptRequestDto(targetStatus))
+        }.getOrNull()
+        if (rResp == null || !rResp.isSuccessful) {
+          val nowMs = System.currentTimeMillis()
+          dao.enqueueChatOp(
+            PendingChatOpEntity(
+              opId = "rcpt_${incoming.messageId}_$targetStatus",
+              opKind = "receipt",
+              conversationId = cleanId,
+              targetMessageId = incoming.messageId,
+              payloadJson = JSONObject().put("status", targetStatus).toString(),
+              createdAtMs = nowMs,
+              retryCount = 0,
+              nextRetryAtMs = nowMs + 2_000L,
+            ),
+          )
+          queuedReceipt = true
         }
       }
+      if (queuedReceipt) {
+        TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
+      }
+    } else if (body.serverEpochMs > 0L) {
+      deltaCursors[cleanId] = maxOf(deltaCursors[cleanId] ?: 0L, body.serverEpochMs)
     }
 
     val flags = body.securityFlags.map { mapFlagDto(it, isSynced = true) }
     if (flags.isNotEmpty()) dao.upsertSecurityFlags(flags)
     if (engine != null) persistSignalState(ownerUid, engine)
+    persistAccountVaultSnapshot(ownerUid)
   }
 
   suspend fun sendTextMessage(
@@ -742,7 +823,9 @@ class TelefamChatRepository(
           nextRetryAtMs = if (isOnline) nowMs + 2_500L else nowMs,
         ),
       )
+      TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
     }
+    persistAccountVaultSnapshot(ownerUid)
     return dao.getChatMessage(localMsg.messageId)
       ?: dao.getChatMessageByClientOpId(clientOpId)
       ?: localMsg
@@ -895,7 +978,10 @@ class TelefamChatRepository(
           nextRetryAtMs = if (isOnline) nowMs + 2_500L else nowMs,
         ),
       )
+      TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
     }
+    val ownerUid = identityStore.sessionFlow.first().userId.orEmpty()
+    if (ownerUid.isNotBlank()) persistAccountVaultSnapshot(ownerUid)
   }
 
   private suspend fun sendRemoteEdit(messageId: String, peerUserId: String, plainText: String): Boolean {
@@ -950,7 +1036,10 @@ class TelefamChatRepository(
           nextRetryAtMs = if (isOnline) nowMs + 2_500L else nowMs,
         ),
       )
+      TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
     }
+    val ownerUid = identityStore.sessionFlow.first().userId.orEmpty()
+    if (ownerUid.isNotBlank()) persistAccountVaultSnapshot(ownerUid)
   }
 
   suspend fun deleteMessageForSelf(messageId: String, conversationId: String) = withContext(Dispatchers.IO) {
@@ -982,7 +1071,10 @@ class TelefamChatRepository(
           nextRetryAtMs = nowMs + 2_500L,
         ),
       )
+      TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
     }
+    val ownerUid = identityStore.sessionFlow.first().userId.orEmpty()
+    if (ownerUid.isNotBlank()) persistAccountVaultSnapshot(ownerUid)
   }
 
   suspend fun batchConversationAction(
@@ -1049,7 +1141,10 @@ class TelefamChatRepository(
           nextRetryAtMs = nowMs + 2_500L,
         ),
       )
+      TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
     }
+    val ownerUid = identityStore.sessionFlow.first().userId.orEmpty()
+    if (ownerUid.isNotBlank()) persistAccountVaultSnapshot(ownerUid)
     snapshot
   }
 
@@ -1133,7 +1228,10 @@ class TelefamChatRepository(
           nextRetryAtMs = nowMs + 2_000L,
         ),
       )
+      TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
     }
+    val ownerUid = identityStore.sessionFlow.first().userId.orEmpty()
+    if (ownerUid.isNotBlank()) persistAccountVaultSnapshot(ownerUid)
   }
 
   suspend fun recordSecurityFlag(
@@ -1168,8 +1266,13 @@ class TelefamChatRepository(
       }.getOrNull()
       if (resp?.isSuccessful == true && resp.body()?.success == true) {
         dao.markSecurityFlagSynced(flag.flagId)
+      } else {
+        TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
       }
+    } else {
+      TelefamBackgroundSyncScheduler.enqueueImmediate(appContext)
     }
+    if (ownerUid.isNotBlank()) persistAccountVaultSnapshot(ownerUid)
     flag
   }
 
@@ -1297,6 +1400,14 @@ class TelefamChatRepository(
             resp?.isSuccessful == true && resp.body()?.success == true
           }
         }
+        "receipt" -> {
+          val obj = runCatching { JSONObject(op.payloadJson) }.getOrNull()
+          val st = obj?.optString("status").orEmpty().ifBlank { "delivered" }
+          val resp = runCatching {
+            api.sendChatReceipt("Bearer $token", fp, op.targetMessageId, ChatReceiptRequestDto(st))
+          }.getOrNull()
+          resp?.isSuccessful == true || resp?.code() == 404
+        }
         else -> true
       }
 
@@ -1307,6 +1418,10 @@ class TelefamChatRepository(
         val delayMs = (3_000L shl nextRetry.coerceAtMost(5)).coerceAtMost(120_000L)
         dao.scheduleChatOpRetry(op.opId, nextRetry, System.currentTimeMillis() + delayMs)
       }
+    }
+    val activeUid = session.userId.orEmpty().trim()
+    if (activeUid.isNotBlank()) {
+      persistAccountVaultSnapshot(activeUid)
     }
   }
 

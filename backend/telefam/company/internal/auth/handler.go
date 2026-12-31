@@ -241,6 +241,15 @@ type Handler struct {
 	deviceLinkRate       map[string][]time.Time
 	verifiedTiers        map[string]string
 	deletedUsers         map[string]int64
+	mediaOwners          map[string]string
+	channels             map[string]StoredChannel
+	channelUsernames     map[string]string
+	channelMembers       map[string]map[string]string
+	channelInvites       map[string]StoredChannelInvite
+	channelIdempotency   map[string]string
+	channelMessages      map[string][]StoredChannelMessage
+	channelMuted         map[string]map[string]bool
+	channelViews         map[string]map[string]struct{}
 }
 
 func NewHandler(
@@ -293,6 +302,15 @@ func NewHandler(
 		deviceLinkRate:       make(map[string][]time.Time),
 		verifiedTiers:        make(map[string]string),
 		deletedUsers:         make(map[string]int64),
+		mediaOwners:          make(map[string]string),
+		channels:             make(map[string]StoredChannel),
+		channelUsernames:     make(map[string]string),
+		channelMembers:       make(map[string]map[string]string),
+		channelInvites:       make(map[string]StoredChannelInvite),
+		channelIdempotency:   make(map[string]string),
+		channelMessages:      make(map[string][]StoredChannelMessage),
+		channelMuted:         make(map[string]map[string]bool),
+		channelViews:         make(map[string]map[string]struct{}),
 	}
 	h.feeds.SetPhotoDimensionResolver(func(mediaID string) (int, int) {
 		h.mu.Lock()
@@ -433,6 +451,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/chat/calls/{callId}/signal", h.handleRelayChatCallSignal)
 	mux.HandleFunc("GET /v1/chat/calls/active", h.handleGetActiveChatCall)
 	mux.HandleFunc("GET /v1/chat/ws", h.handleChatWebSocket)
+	mux.HandleFunc("GET /v1/channels/check-username", h.handleCheckChannelUsername)
+	mux.HandleFunc("POST /v1/channels", h.handleCreateChannel)
+	mux.HandleFunc("GET /v1/channels/mine", h.handleListMyChannels)
+	mux.HandleFunc("GET /v1/channels/{id}", h.handleGetChannelDetail)
+	mux.HandleFunc("POST /v1/channels/{id}/join", h.handleJoinChannel)
+	mux.HandleFunc("PUT /v1/channels/{id}/mute", h.handleSetChannelMute)
+	mux.HandleFunc("GET /v1/channels/{id}/messages", h.handleListChannelMessages)
+	mux.HandleFunc("POST /v1/channels/{id}/messages", h.handleSendChannelMessage)
+	mux.HandleFunc("POST /v1/channels/{id}/views", h.handleRecordChannelViews)
 	mux.HandleFunc("GET /v1/stars/summary", h.handleGetStarsSummary)
 	mux.HandleFunc("POST /v1/stars/checkout", h.handleCreateStarCheckout)
 	mux.HandleFunc("POST /v1/stars/payments/verify", h.handleVerifyStarPayment)
@@ -822,6 +849,7 @@ func (h *Handler) handleAvatarUpload(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	h.mediaMeta[processed.MediaID] = processed
+	h.mediaOwners[processed.MediaID] = claims.UserID
 	h.mu.Unlock()
 
 	h.audit.Record(claims.UserID, "media_avatar_uploaded", deviceFP, ipFP, map[string]string{
@@ -2365,7 +2393,17 @@ func (h *Handler) resolveAuthorSummary(viewerID, authorID string) feeds.AuthorSu
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	h.mu.Lock()
+	chatSvc := h.chat
+	h.mu.Unlock()
+	cacheBackend := "memory_standby"
+	if chatSvc != nil {
+		cacheBackend = chatSvc.CacheBackendName()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"cache_backend": cacheBackend,
+	})
 }
 
 func (h *Handler) issueAuthResponse(w http.ResponseWriter, userID, email, deviceFP, ipFP string) {

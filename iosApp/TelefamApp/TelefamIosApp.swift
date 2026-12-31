@@ -2,11 +2,16 @@ import SwiftUI
 
 @main
 struct TelefamIosApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var sessionStore = TelefamIosSessionStore()
     @StateObject private var moderationStore = TelefamIosModerationStore()
     @AppStorage("telefam_ios_theme_mode") private var themeModeRaw: String = TelefamThemeMode.system.rawValue
     @State private var isSplashing: Bool = true
     @State private var deepLinkBlockedToast: String? = nil
+
+    init() {
+        TelefamIosBackgroundSyncScheduler.shared.registerTasks()
+    }
 
     private var themeModeBinding: Binding<TelefamThemeMode> {
         Binding(
@@ -112,6 +117,11 @@ struct TelefamIosApp: App {
             .onChange(of: sessionStore.networkRestoreTick) { _ in
                 if sessionStore.isAuthenticated {
                     Task { await moderationStore.syncStatus(sessionStore: sessionStore) }
+                }
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .background && sessionStore.isAuthenticated {
+                    TelefamIosBackgroundSyncScheduler.shared.scheduleNext()
                 }
             }
             .onOpenURL { incomingURL in

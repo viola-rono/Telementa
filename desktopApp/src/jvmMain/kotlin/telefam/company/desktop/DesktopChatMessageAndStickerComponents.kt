@@ -121,6 +121,8 @@ enum class DesktopChatSvg {
   MARK_UNREAD,
   BLOCK,
   CLOSE,
+  REPLY,
+  ARROW_DOWN,
 }
 
 @Composable
@@ -345,6 +347,25 @@ fun DesktopChatVectorIcon(
         drawLine(tint, Offset(w * 0.24f, h * 0.24f), Offset(w * 0.76f, h * 0.76f), strokeWidth = stroke.width)
         drawLine(tint, Offset(w * 0.76f, h * 0.24f), Offset(w * 0.24f, h * 0.76f), strokeWidth = stroke.width)
       }
+      DesktopChatSvg.REPLY -> {
+        val p = Path().apply {
+          moveTo(w * 0.44f, h * 0.22f)
+          lineTo(w * 0.14f, h * 0.46f)
+          lineTo(w * 0.44f, h * 0.70f)
+          moveTo(w * 0.14f, h * 0.46f)
+          lineTo(w * 0.64f, h * 0.46f)
+          quadraticTo(w * 0.84f, h * 0.46f, w * 0.84f, h * 0.76f)
+        }
+        drawPath(p, tint, style = stroke)
+      }
+      DesktopChatSvg.ARROW_DOWN -> {
+        val p = Path().apply {
+          moveTo(w * 0.22f, h * 0.36f)
+          lineTo(w * 0.50f, h * 0.66f)
+          lineTo(w * 0.78f, h * 0.36f)
+        }
+        drawPath(p, tint, style = stroke)
+      }
     }
   }
 }
@@ -414,6 +435,24 @@ fun DesktopAnimatedGiflyMedia(
   }
 }
 
+data class DesktopParsedReplyQuote(
+  val senderName: String,
+  val previewText: String,
+  val body: String,
+)
+
+fun parseDesktopReplyQuote(raw: String): DesktopParsedReplyQuote? {
+  val lines = raw.split('\n')
+  if (lines.size < 3) return null
+  val sender = lines[0].trim()
+  val quoteLine = lines[1]
+  if (sender.isEmpty() || !quoteLine.startsWith("> ")) return null
+  val preview = quoteLine.removePrefix("> ").trim()
+  val body = lines.drop(2).joinToString("\n").trim()
+  if (preview.isEmpty() || body.isEmpty()) return null
+  return DesktopParsedReplyQuote(senderName = sender, previewText = preview, body = body)
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DesktopChatMessageBubble(
@@ -430,6 +469,7 @@ fun DesktopChatMessageBubble(
   apiClient: DesktopApiClient,
   onToggleVoice: () -> Unit,
   onCopy: (String) -> Unit,
+  onReply: () -> Unit,
   onForward: () -> Unit,
   onEdit: () -> Unit,
   onUnsend: () -> Unit,
@@ -449,9 +489,13 @@ fun DesktopChatMessageBubble(
     }
   }
 
+  val parsedQuote = remember(msg.plainText, msg.messageType) {
+    if (msg.messageType == "text") parseDesktopReplyQuote(msg.plainText) else null
+  }
+  val displayBody = parsedQuote?.body ?: msg.plainText
   val isStickerOrMedia = msg.messageType == "sticker" || msg.messageType == "gif" || msg.messageType == "clip"
-  val longText = msg.plainText.length > 360 || msg.plainText.count { it == '\n' } > 6
-  val shownText = if (!longText || expandedText) msg.plainText else msg.plainText.take(360) + "..."
+  val longText = displayBody.length > 360 || displayBody.count { it == '\n' } > 6
+  val shownText = if (!longText || expandedText) displayBody else displayBody.take(360) + "..."
   val formattedTime = remember(msg.createdAtMs) {
     if (msg.createdAtMs <= 0L) "" else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(msg.createdAtMs))
   }
@@ -459,7 +503,7 @@ fun DesktopChatMessageBubble(
   Row(
     modifier = Modifier
       .fillMaxWidth()
-      .padding(horizontal = 16.dp, vertical = 4.dp)
+      .padding(horizontal = 14.dp, vertical = 2.dp)
       .alpha(dissolveAlpha.value)
       .scale(dissolveScale.value),
     horizontalArrangement = if (isOwn) Arrangement.End else Arrangement.Start,
@@ -553,7 +597,7 @@ fun DesktopChatMessageBubble(
             .then(
               if (!isOwn && !isDark) Modifier.border(0.8.dp, Color(0xFFE5E7EB), bubbleShape) else Modifier,
             )
-            .padding(horizontal = 13.dp, vertical = 9.dp),
+            .padding(horizontal = 11.dp, vertical = 5.5.dp),
         ) {
           Column {
             if (msg.forwardedFromUserId.isNotBlank()) {
@@ -561,20 +605,67 @@ fun DesktopChatMessageBubble(
                 DesktopChatVectorIcon(DesktopChatSvg.FORWARD, metaColor, 12.dp)
                 Text("Forwarded", color = metaColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
               }
-              Spacer(modifier = Modifier.height(3.dp))
+              Spacer(modifier = Modifier.height(2.dp))
+            }
+
+            if (parsedQuote != null) {
+              val barColor = if (isOwn) Color.White else bubbleGradient.first()
+              val quoteBg = if (isOwn) Color.Black.copy(alpha = 0.16f) else bubbleGradient.first().copy(alpha = 0.11f)
+              Row(
+                modifier = Modifier
+                  .padding(bottom = 4.dp)
+                  .clip(RoundedCornerShape(8.dp))
+                  .background(quoteBg)
+                  .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .width(2.5.dp)
+                    .height(26.dp)
+                    .clip(CircleShape)
+                    .background(barColor),
+                )
+                Column {
+                  Text(
+                    text = parsedQuote.senderName,
+                    color = barColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = parsedQuote.previewText,
+                    color = textColor.copy(alpha = 0.8f),
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
             }
 
             if (msg.messageType == "voice" || msg.messageType == "voice_once") {
               val isViewOnce = msg.messageType == "voice_once"
               val sec = (msg.voiceDurationMs / 1000L).coerceAtLeast(1L)
+              val mmSs = String.format("%d:%02d", sec / 60L, sec % 60L)
+              val infinite = rememberInfiniteTransition(label = "voice_wave")
+              val phase by infinite.animateFloat(
+                initialValue = 0f,
+                targetValue = (2f * PI).toFloat(),
+                animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart),
+                label = "wave_phase",
+              )
               Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
               ) {
                 Surface(
                   shape = CircleShape,
                   color = if (isOwn) Color.White.copy(alpha = 0.22f) else bubbleGradient.first().copy(alpha = 0.16f),
-                  modifier = Modifier.size(36.dp),
+                  modifier = Modifier.size(34.dp),
                 ) {
                   Box(contentAlignment = Alignment.Center) {
                     DesktopChatVectorIcon(
@@ -584,59 +675,75 @@ fun DesktopChatMessageBubble(
                         else -> DesktopChatSvg.PLAY
                       },
                       tint = if (isOwn) Color.White else bubbleGradient.first(),
-                      size = 16.dp,
+                      size = 15.dp,
                     )
                   }
                 }
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                    modifier = Modifier.height(18.dp),
+                  ) {
+                    val barColor = if (isOwn) Color.White else bubbleGradient.first()
+                    for (i in 0 until 16) {
+                      val base = 0.28f + 0.55f * ((sin(i * 1.15f + 0.6f) + 1f) * 0.5f)
+                      val animated = if (isPlayingVoice) {
+                        (base * (0.55f + 0.45f * sin(phase + i * 0.65f))).coerceIn(0.22f, 1f)
+                      } else {
+                        base.coerceIn(0.22f, 0.92f)
+                      }
+                      Box(
+                        modifier = Modifier
+                          .width(2.5.dp)
+                          .height((16f * animated).dp)
+                          .clip(CircleShape)
+                          .background(barColor.copy(alpha = if (isPlayingVoice) 0.95f else 0.72f)),
+                      )
+                    }
+                  }
                   Text(
                     text = when {
-                      isViewOnce && isOwn -> "View-once voice (${sec}s)"
-                      isViewOnce -> "Tap to listen (${if (msg.viewOnceTtlSec > 0) "${msg.viewOnceTtlSec}s" else "once"})"
-                      else -> "Voice note · ${sec}s"
+                      isPlayingVoice -> "Playing · $mmSs"
+                      isViewOnce && isOwn -> "View-once · $mmSs"
+                      isViewOnce -> if (msg.viewOnceTtlSec > 0) "Once · ${msg.viewOnceTtlSec}s" else "Once"
+                      else -> mmSs
                     },
-                    color = textColor,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    color = metaColor,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
                   )
-                  if (isViewOnce && isOwn) {
-                    Text(
-                      text = "Receiver only",
-                      color = metaColor,
-                      fontSize = 11.sp,
-                    )
-                  }
                 }
               }
             } else {
               Text(
                 text = shownText,
                 color = textColor,
-                fontSize = 14.5.sp,
-                lineHeight = 20.sp,
+                fontSize = 14.sp,
+                lineHeight = 18.5.sp,
               )
               if (longText) {
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(3.dp))
                 Text(
                   text = if (expandedText) "Read less" else "Read more",
                   color = if (isOwn) Color.White else bubbleGradient.first(),
-                  fontSize = 12.5.sp,
+                  fontSize = 12.sp,
                   fontWeight = FontWeight.Bold,
                   modifier = Modifier.clickable { expandedText = !expandedText },
                 )
               }
             }
 
-            Spacer(modifier = Modifier.height(3.dp))
+            Spacer(modifier = Modifier.height(2.dp))
             Row(
               modifier = Modifier.align(Alignment.End),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(4.dp),
+              horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
               if (msg.editedAtMs > 0L) {
-                Text("edited", color = metaColor, fontSize = 10.sp)
+                Text("edited", color = metaColor, fontSize = 9.5.sp)
               }
-              Text(formattedTime, color = metaColor, fontSize = 10.5.sp)
+              Text(formattedTime, color = metaColor, fontSize = 10.sp)
               if (isOwn) {
                 DesktopDeliveryStatusIcon(
                   status = msg.deliveryStatus,
@@ -661,14 +768,24 @@ fun DesktopChatMessageBubble(
       }
 
       DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-        if (canCopy && msg.plainText.isNotBlank() && msg.messageType == "text") {
+        if (msg.messageType != "voice_once") {
+          DropdownMenuItem(
+            text = { Text("Reply") },
+            leadingIcon = { DesktopChatVectorIcon(DesktopChatSvg.REPLY, MaterialTheme.colorScheme.onSurface, 16.dp) },
+            onClick = {
+              showMenu = false
+              onReply()
+            },
+          )
+        }
+        if (canCopy && displayBody.isNotBlank() && msg.messageType == "text") {
           DropdownMenuItem(
             text = { Text("Copy") },
             leadingIcon = { DesktopChatVectorIcon(DesktopChatSvg.COPY, MaterialTheme.colorScheme.onSurface, 16.dp) },
             onClick = {
               showMenu = false
-              clipboard.setText(AnnotatedString(msg.plainText))
-              onCopy(msg.plainText)
+              clipboard.setText(AnnotatedString(displayBody))
+              onCopy(displayBody)
             },
           )
         }

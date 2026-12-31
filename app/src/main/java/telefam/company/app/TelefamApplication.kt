@@ -11,6 +11,7 @@ import telefam.company.data.network.TelefamApiService
 import telefam.company.data.repository.TelefamRepository
 import telefam.company.media.TelefamVideoCacheManager
 import telefam.company.security.DeviceContextCollector
+import telefam.company.sync.TelefamBackgroundSyncScheduler
 
 class TelefamApplication : Application(), ImageLoaderFactory {
   lateinit var repository: TelefamRepository
@@ -37,6 +38,7 @@ class TelefamApplication : Application(), ImageLoaderFactory {
     DeviceContextCollector.registerLocationModeReceiver(applicationContext) {
       repository.onDeviceLocationModeChangedAsync()
     }
+    TelefamBackgroundSyncScheduler.schedulePeriodic(applicationContext)
   }
 
   override fun newImageLoader(): ImageLoader {

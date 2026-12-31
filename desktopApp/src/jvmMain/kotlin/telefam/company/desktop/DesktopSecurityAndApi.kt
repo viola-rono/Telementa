@@ -803,7 +803,6 @@ class DesktopApiClient(
     vault.clearModerationSnapshot()
     cachedModeration = null
     onModerationUpdated(null)
-    DesktopLocalVaultCrypto.purgeAllChatCaches()
   }
 
   fun flushPendingOfflineLogouts() {
@@ -878,8 +877,6 @@ class DesktopApiClient(
     val uid = DesktopJson.str(map, "user_id").ifBlank { session.userId }
     if (session.userId.isNotBlank() && session.userId != uid) {
       purgeLocalAccountCaches()
-    } else {
-      DesktopLocalVaultCrypto.purgeCachesNotOwnedBy(uid)
     }
     val updated = session.copy(
       userId = uid,
@@ -1107,6 +1104,229 @@ class DesktopApiClient(
     if (resp.first !in 200..299) return null
     val map = DesktopJson.parseObject(resp.second)
     return DesktopJson.bool(map, "available")
+  }
+
+  fun checkChannelUsername(rawUsername: String): DesktopChannelUsernameCheck {
+    val clean = normalizeDesktopChannelUsername(rawUsername)
+    val localErr = validateDesktopChannelUsername(clean)
+    if (localErr != null) {
+      return DesktopChannelUsernameCheck(username = clean, available = false, reason = localErr)
+    }
+    val encoded = URLEncoder.encode(clean, StandardCharsets.UTF_8)
+    val resp = executeRaw("GET", "/v1/channels/check-username?u=$encoded", null, auth = true)
+      ?: return DesktopChannelUsernameCheck(username = clean, available = false, reason = "offline")
+    if (resp.first !in 200..299) {
+      return DesktopChannelUsernameCheck(username = clean, available = false, reason = "error")
+    }
+    val map = DesktopJson.parseObject(resp.second)
+    return DesktopChannelUsernameCheck(
+      username = DesktopJson.str(map, "username").ifBlank { clean },
+      available = DesktopJson.bool(map, "available"),
+      reason = DesktopJson.str(map, "reason"),
+    )
+  }
+
+  fun createChannel(
+    clientOpId: String,
+    name: String,
+    rawUsername: String,
+    description: String,
+    avatarMediaId: String,
+    visibility: String,
+    inviteEnabled: Boolean,
+  ): DesktopApiOutcome<DesktopCreatedChannel> {
+    val cleanVis = if (visibility == "private") "private" else "public"
+    val finalInvite = inviteEnabled || cleanVis == "private"
+    val cleanUsername = normalizeDesktopChannelUsername(rawUsername)
+    val json = buildString {
+      append('{')
+      append("\"client_op_id\":\"").append(DesktopJson.escape(clientOpId)).append("\",")
+      append("\"name\":\"").append(DesktopJson.escape(name.trim())).append("\",")
+      append("\"username\":\"").append(DesktopJson.escape(cleanUsername)).append("\",")
+      append("\"description\":\"").append(DesktopJson.escape(description.trim().take(255))).append("\",")
+      append("\"avatar_media_id\":\"").append(DesktopJson.escape(avatarMediaId)).append("\",")
+      append("\"visibility\":\"").append(cleanVis).append("\",")
+      append("\"invite_enabled\":").append(finalInvite)
+      append('}')
+    }
+    val resp = executeRaw(
+      "POST",
+      "/v1/channels",
+      json.toByteArray(StandardCharsets.UTF_8),
+      auth = true,
+      contentType = "application/json",
+    ) ?: return DesktopApiOutcome.Fail(0, "Network unavailable. Please try again.")
+    if (resp.first !in 200..299) {
+      return DesktopApiOutcome.Fail(resp.first, parseError(resp.first, resp.second))
+    }
+    val root = DesktopJson.parseObject(resp.second)
+    @Suppress("UNCHECKED_CAST")
+    val ch = root["channel"] as? Map<String, Any?> ?: return DesktopApiOutcome.Fail(resp.first, "Could not create channel.")
+    return DesktopApiOutcome.Ok(
+      DesktopCreatedChannel(
+        channelId = DesktopJson.str(ch, "channel_id"),
+        name = DesktopJson.str(ch, "name"),
+        username = DesktopJson.str(ch, "username"),
+        handleUrl = DesktopJson.str(ch, "handle_url").ifBlank { "t.me/${DesktopJson.str(ch, "username")}" },
+        description = DesktopJson.str(ch, "description"),
+        visibility = DesktopJson.str(ch, "visibility").ifBlank { cleanVis },
+        inviteEnabled = DesktopJson.bool(ch, "invite_enabled"),
+        inviteLink = DesktopJson.str(ch, "invite_link"),
+        memberCount = DesktopJson.long(ch, "member_count", 1L).toInt(),
+      ),
+    )
+  }
+
+  fun getChannelDetail(channelId: String): DesktopApiOutcome<DesktopChannelDetail> {
+    val cleanId = URLEncoder.encode(channelId.trim(), StandardCharsets.UTF_8)
+    val resp = executeRaw("GET", "/v1/channels/$cleanId", null, auth = true)
+      ?: return DesktopApiOutcome.Fail(0, "Offline")
+    if (resp.first !in 200..299) return DesktopApiOutcome.Fail(resp.first, parseError(resp.first, resp.second))
+    val root = DesktopJson.parseObject(resp.second)
+    val ch = DesktopJson.obj(root, "channel")
+    return DesktopApiOutcome.Ok(
+      DesktopChannelDetail(
+        channelId = DesktopJson.str(ch, "channel_id").ifBlank { channelId },
+        ownerUserId = DesktopJson.str(ch, "owner_user_id"),
+        name = DesktopJson.str(ch, "name"),
+        username = DesktopJson.str(ch, "username"),
+        handleUrl = DesktopJson.str(ch, "handle_url"),
+        description = DesktopJson.str(ch, "description"),
+        avatarUrl = DesktopJson.str(ch, "avatar_url"),
+        visibility = DesktopJson.str(ch, "visibility").ifBlank { "public" },
+        memberCount = DesktopJson.long(ch, "member_count", 1L).toInt().coerceAtLeast(1),
+        isJoined = DesktopJson.bool(ch, "is_joined"),
+        isMuted = DesktopJson.bool(ch, "is_muted"),
+        userRole = DesktopJson.str(ch, "user_role"),
+        createdAtMs = DesktopJson.long(ch, "created_at_ms", 0L),
+      ),
+    )
+  }
+
+  fun joinChannel(channelId: String): DesktopApiOutcome<DesktopChannelJoinResult> {
+    val cleanId = URLEncoder.encode(channelId.trim(), StandardCharsets.UTF_8)
+    val resp = executeRaw("POST", "/v1/channels/$cleanId/join", "{}".toByteArray(StandardCharsets.UTF_8), auth = true)
+      ?: return DesktopApiOutcome.Fail(0, "Offline")
+    if (resp.first !in 200..299) return DesktopApiOutcome.Fail(resp.first, parseError(resp.first, resp.second))
+    val root = DesktopJson.parseObject(resp.second)
+    return DesktopApiOutcome.Ok(
+      DesktopChannelJoinResult(
+        isJoined = DesktopJson.bool(root, "is_joined", true),
+        isMuted = DesktopJson.bool(root, "is_muted", false),
+        userRole = DesktopJson.str(root, "user_role").ifBlank { "subscriber" },
+        memberCount = DesktopJson.long(root, "member_count", 1L).toInt().coerceAtLeast(1),
+      ),
+    )
+  }
+
+  fun setChannelMute(channelId: String, isMuted: Boolean): DesktopApiOutcome<Boolean> {
+    val cleanId = URLEncoder.encode(channelId.trim(), StandardCharsets.UTF_8)
+    val body = "{\"is_muted\":$isMuted}"
+    val resp = executeRaw("PUT", "/v1/channels/$cleanId/mute", body.toByteArray(StandardCharsets.UTF_8), auth = true)
+      ?: return DesktopApiOutcome.Fail(0, "Offline")
+    if (resp.first !in 200..299) return DesktopApiOutcome.Fail(resp.first, parseError(resp.first, resp.second))
+    return DesktopApiOutcome.Ok(isMuted)
+  }
+
+  fun listChannelMessages(
+    channelId: String,
+    beforeMs: Long? = null,
+    limit: Int = 30,
+  ): DesktopApiOutcome<DesktopChannelMessagesPage> {
+    val cleanId = URLEncoder.encode(channelId.trim(), StandardCharsets.UTF_8)
+    val query = if (beforeMs != null && beforeMs > 0L) "?before=$beforeMs&limit=$limit" else "?limit=$limit"
+    val resp = executeRaw("GET", "/v1/channels/$cleanId/messages$query", null, auth = true)
+      ?: return DesktopApiOutcome.Fail(0, "Offline")
+    if (resp.first !in 200..299) return DesktopApiOutcome.Fail(resp.first, parseError(resp.first, resp.second))
+    val root = DesktopJson.parseObject(resp.second)
+    val items = DesktopJson.objList(root, "messages").map { m ->
+      DesktopChannelMessage(
+        messageId = DesktopJson.str(m, "message_id"),
+        channelId = DesktopJson.str(m, "channel_id").ifBlank { channelId },
+        senderUserId = DesktopJson.str(m, "sender_user_id"),
+        senderName = DesktopJson.str(m, "sender_name"),
+        senderAvatarUrl = DesktopJson.str(m, "sender_avatar_url"),
+        clientOpId = DesktopJson.str(m, "client_op_id"),
+        messageType = DesktopJson.str(m, "message_type").ifBlank { "text" },
+        bodyText = DesktopJson.str(m, "body_text"),
+        mediaUrl = DesktopJson.str(m, "media_url"),
+        mediaId = DesktopJson.str(m, "media_id"),
+        voiceDurationMs = DesktopJson.long(m, "voice_duration_ms", 0L),
+        viewOnceTtlSec = DesktopJson.long(m, "view_once_ttl_sec", 0L).toInt(),
+        deliveryStatus = DesktopJson.str(m, "delivery_status").ifBlank { "delivered" },
+        viewCount = DesktopJson.long(m, "view_count", 1L).toInt().coerceAtLeast(1),
+        createdAtMs = DesktopJson.long(m, "created_at_ms", 0L),
+      )
+    }
+    return DesktopApiOutcome.Ok(
+      DesktopChannelMessagesPage(
+        messages = items,
+        hasMore = DesktopJson.bool(root, "has_more", false),
+      ),
+    )
+  }
+
+  fun sendChannelMessage(
+    channelId: String,
+    clientOpId: String,
+    messageType: String,
+    bodyText: String = "",
+    mediaUrl: String = "",
+    mediaId: String = "",
+    voiceDurationMs: Long = 0L,
+    viewOnceTtlSec: Int = 0,
+  ): DesktopApiOutcome<DesktopChannelMessage> {
+    val cleanId = URLEncoder.encode(channelId.trim(), StandardCharsets.UTF_8)
+    val json = buildString {
+      append('{')
+      append("\"client_op_id\":\"").append(DesktopJson.escape(clientOpId)).append("\",")
+      append("\"message_type\":\"").append(DesktopJson.escape(messageType)).append("\",")
+      append("\"body_text\":\"").append(DesktopJson.escape(bodyText)).append("\",")
+      append("\"media_url\":\"").append(DesktopJson.escape(mediaUrl)).append("\",")
+      append("\"media_id\":\"").append(DesktopJson.escape(mediaId)).append("\",")
+      append("\"voice_duration_ms\":").append(voiceDurationMs).append(',')
+      append("\"view_once_ttl_sec\":").append(viewOnceTtlSec)
+      append('}')
+    }
+    val resp = executeRaw("POST", "/v1/channels/$cleanId/messages", json.toByteArray(StandardCharsets.UTF_8), auth = true)
+      ?: return DesktopApiOutcome.Fail(0, "Offline")
+    if (resp.first !in 200..299) return DesktopApiOutcome.Fail(resp.first, parseError(resp.first, resp.second))
+    val root = DesktopJson.parseObject(resp.second)
+    val m = DesktopJson.obj(root, "message")
+    return DesktopApiOutcome.Ok(
+      DesktopChannelMessage(
+        messageId = DesktopJson.str(m, "message_id"),
+        channelId = DesktopJson.str(m, "channel_id").ifBlank { channelId },
+        senderUserId = DesktopJson.str(m, "sender_user_id"),
+        senderName = DesktopJson.str(m, "sender_name"),
+        senderAvatarUrl = DesktopJson.str(m, "sender_avatar_url"),
+        clientOpId = DesktopJson.str(m, "client_op_id").ifBlank { clientOpId },
+        messageType = DesktopJson.str(m, "message_type").ifBlank { messageType },
+        bodyText = DesktopJson.str(m, "body_text").ifBlank { bodyText },
+        mediaUrl = DesktopJson.str(m, "media_url").ifBlank { mediaUrl },
+        mediaId = DesktopJson.str(m, "media_id").ifBlank { mediaId },
+        voiceDurationMs = DesktopJson.long(m, "voice_duration_ms", voiceDurationMs),
+        viewOnceTtlSec = DesktopJson.long(m, "view_once_ttl_sec", viewOnceTtlSec.toLong()).toInt(),
+        deliveryStatus = DesktopJson.str(m, "delivery_status").ifBlank { "delivered" },
+        viewCount = DesktopJson.long(m, "view_count", 1L).toInt().coerceAtLeast(1),
+        createdAtMs = DesktopJson.long(m, "created_at_ms", System.currentTimeMillis()),
+      ),
+    )
+  }
+
+  fun recordChannelViews(channelId: String, messageIds: List<String>): DesktopApiOutcome<Map<String, Int>> {
+    val cleanId = URLEncoder.encode(channelId.trim(), StandardCharsets.UTF_8)
+    val idsJson = messageIds.joinToString(",") { "\"${DesktopJson.escape(it)}\"" }
+    val body = "{\"message_ids\":[$idsJson]}"
+    val resp = executeRaw("POST", "/v1/channels/$cleanId/views", body.toByteArray(StandardCharsets.UTF_8), auth = true)
+      ?: return DesktopApiOutcome.Fail(0, "Offline")
+    if (resp.first !in 200..299) return DesktopApiOutcome.Fail(resp.first, parseError(resp.first, resp.second))
+    val root = DesktopJson.parseObject(resp.second)
+    val countsObj = DesktopJson.obj(root, "view_counts")
+    val counts = countsObj.mapValues { (_, v) ->
+      (v as? Number)?.toInt() ?: v?.toString()?.toIntOrNull() ?: 1
+    }
+    return DesktopApiOutcome.Ok(counts)
   }
 
   fun uploadAvatar(bytes: ByteArray, cx: Float, cy: Float, scale: Float): DesktopApiOutcome<DesktopMediaUploadResult> {

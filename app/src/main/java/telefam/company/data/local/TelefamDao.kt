@@ -327,6 +327,9 @@ interface TelefamDao {
   @Query("SELECT COUNT(*) FROM pending_settings_ops WHERE userId = :userId")
   suspend fun countPendingSettingsOps(userId: String): Int
 
+  @Query("SELECT COUNT(*) FROM pending_settings_ops")
+  suspend fun countAllPendingSettingsOps(): Int
+
   @Query("SELECT COUNT(*) FROM contact_sync_actions")
   suspend fun countPendingContactSyncActions(): Int
 
@@ -463,6 +466,21 @@ interface TelefamDao {
 
   @Query("DELETE FROM pending_chat_ops WHERE opId = :opId")
   suspend fun deleteChatOp(opId: String)
+
+  @Query("SELECT * FROM chat_conversations")
+  suspend fun getAllConversations(): List<ChatConversationEntity>
+
+  @Query("SELECT * FROM chat_messages")
+  suspend fun getAllChatMessages(): List<ChatMessageEntity>
+
+  @Query("SELECT * FROM chat_security_flags")
+  suspend fun getAllSecurityFlags(): List<ChatSecurityFlagEntity>
+
+  @Query("SELECT * FROM pending_chat_ops")
+  suspend fun getAllPendingChatOps(): List<PendingChatOpEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertChatOps(ops: List<PendingChatOpEntity>)
 
   @Query("UPDATE pending_chat_ops SET retryCount = :retryCount, nextRetryAtMs = :nextRetryAtMs WHERE opId = :opId")
   suspend fun scheduleChatOpRetry(opId: String, retryCount: Int, nextRetryAtMs: Long)

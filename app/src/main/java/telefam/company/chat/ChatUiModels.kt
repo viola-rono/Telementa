@@ -70,6 +70,7 @@ data class TelefamChatUiState(
   val activeRequestActionIds: Set<String> = emptySet(),
   val showArchivedChatsScreen: Boolean = false,
   val showMessageRequestsScreen: Boolean = false,
+  val showCreateChannelScreen: Boolean = false,
   val sharedMediaTab: String? = null,
   val toastMessage: String? = null,
   val activeCall: ActiveChatCallUiState? = null,

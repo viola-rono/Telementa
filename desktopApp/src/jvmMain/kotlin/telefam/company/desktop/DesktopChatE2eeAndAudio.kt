@@ -66,33 +66,59 @@ internal object DesktopLocalVaultCrypto {
     if (!exists()) mkdirs()
   }
 
-  fun purgeAllChatCaches() {
-    runCatching {
-      appDir.listFiles()?.forEach { f ->
-        if (f.isFile && (f.name.startsWith("chat_cache_") || f.name.startsWith("e2ee_keys_"))) {
-          f.delete()
-        }
-      }
-      File(appDir, "voices").listFiles()?.forEach { it.delete() }
-    }
+  private fun sanitizeKeyFileName(tag: String): String {
+    val clean = tag.ifBlank { "anon" }.toByteArray(StandardCharsets.UTF_8)
+    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(clean)
+    val hex = hash.joinToString("") { "%02x".format(it) }.take(24)
+    return "vault_key_$hex.key"
   }
 
-  fun purgeCachesNotOwnedBy(userId: String) {
-    val suffix = "${userId.ifBlank { "anon" }}.dat"
-    runCatching {
-      appDir.listFiles()?.forEach { f ->
-        if (f.isFile && (f.name.startsWith("chat_cache_") || f.name.startsWith("e2ee_keys_")) && !f.name.endsWith(suffix)) {
-          f.delete()
-        }
+  private fun getOrCreateRandomKey(tag: String): SecretKey {
+    val keyFile = File(appDir, sanitizeKeyFileName(tag))
+    val existing = runCatching {
+      if (keyFile.exists()) {
+        val raw = keyFile.readBytes()
+        if (raw.size == 32) raw else null
+      } else {
+        null
       }
+    }.getOrNull()
+    if (existing != null) return SecretKeySpec(existing, "AES")
+
+    val fresh = ByteArray(32).also { SecureRandom().nextBytes(it) }
+    runCatching {
+      keyFile.writeBytes(fresh)
+      Files.setPosixFilePermissions(keyFile.toPath(), PosixFilePermissions.fromString("rw-------"))
     }
+    return SecretKeySpec(fresh, "AES")
   }
 
-  private fun deriveLocalKey(tag: String): SecretKey {
+  private fun deriveLegacyLocalKey(tag: String): SecretKey {
     val hostSeed = "${System.getProperty("user.name")}|${System.getProperty("os.name")}|telefam-desktop-chat-v1|$tag"
     val digest = java.security.MessageDigest.getInstance("SHA-256")
       .digest(hostSeed.toByteArray(StandardCharsets.UTF_8))
     return SecretKeySpec(digest, "AES")
+  }
+
+  /** Preserves per-account encrypted caches on sign-out / account switch per policy. */
+  fun purgeAllChatCaches() {
+    // Intentionally retained per account until explicit local account deletion.
+  }
+
+  /** Preserves per-account encrypted caches on account switch per policy. */
+  fun purgeCachesNotOwnedBy(userId: String) {
+    // Intentionally retained per account until explicit local account deletion.
+    if (userId.isBlank()) return
+  }
+
+  fun deleteAccountCache(userId: String) {
+    val clean = userId.trim()
+    if (clean.isBlank()) return
+    runCatching {
+      File(appDir, "chat_cache_$clean.dat").delete()
+      File(appDir, "e2ee_keys_$clean.dat").delete()
+      File(appDir, sanitizeKeyFileName(clean)).delete()
+    }
   }
 
   fun writeEncryptedJson(fileName: String, tag: String, json: String) {
@@ -100,7 +126,7 @@ internal object DesktopLocalVaultCrypto {
       val file = File(appDir, fileName)
       val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
       val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-      cipher.init(Cipher.ENCRYPT_MODE, deriveLocalKey(tag), GCMParameterSpec(128, iv))
+      cipher.init(Cipher.ENCRYPT_MODE, getOrCreateRandomKey(tag), GCMParameterSpec(128, iv))
       val enc = cipher.doFinal(json.toByteArray(StandardCharsets.UTF_8))
       val combined = ByteArray(iv.size + enc.size)
       System.arraycopy(iv, 0, combined, 0, iv.size)
@@ -113,18 +139,64 @@ internal object DesktopLocalVaultCrypto {
   }
 
   fun readEncryptedJson(fileName: String, tag: String): String? {
-    return runCatching {
-      val file = File(appDir, fileName)
-      if (!file.exists()) return null
-      val bytes = file.readBytes()
-      if (bytes.size <= 12) return null
-      val iv = bytes.copyOfRange(0, 12)
-      val enc = bytes.copyOfRange(12, bytes.size)
+    val file = File(appDir, fileName)
+    if (!file.exists()) return null
+    val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+    if (bytes.size <= 12) return null
+    val iv = bytes.copyOfRange(0, 12)
+    val enc = bytes.copyOfRange(12, bytes.size)
+
+    val modern = runCatching {
       val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-      cipher.init(Cipher.DECRYPT_MODE, deriveLocalKey(tag), GCMParameterSpec(128, iv))
+      cipher.init(Cipher.DECRYPT_MODE, getOrCreateRandomKey(tag), GCMParameterSpec(128, iv))
       String(cipher.doFinal(enc), StandardCharsets.UTF_8)
     }.getOrNull()
+    if (modern != null) return modern
+
+    val legacy = runCatching {
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, deriveLegacyLocalKey(tag), GCMParameterSpec(128, iv))
+      String(cipher.doFinal(enc), StandardCharsets.UTF_8)
+    }.getOrNull()
+    if (legacy != null) {
+      writeEncryptedJson(fileName, tag, legacy)
+    }
+    return legacy
   }
+}
+
+data class DesktopE2eeVerificationFingerprint(
+  val localUserId: String,
+  val peerUserId: String,
+  val groups: List<String>,
+  val fullDigits: String,
+  val qrPayload: String,
+  val digestHex: String,
+  val protocolLabel: String,
+) {
+  fun matchesInput(raw: String): Boolean {
+    val cleaned = raw.trim()
+    if (cleaned.isEmpty()) return false
+    val expectedPayloadBytes = qrPayload.toByteArray(StandardCharsets.UTF_8)
+    val inputBytes = cleaned.toByteArray(StandardCharsets.UTF_8)
+    if (java.security.MessageDigest.isEqual(expectedPayloadBytes, inputBytes)) return true
+    val digitsOnlyExpected = fullDigits.filter { it.isDigit() }
+    val digitsOnlyInput = cleaned.filter { it.isDigit() }
+    if (digitsOnlyInput.length >= 60) {
+      return java.security.MessageDigest.isEqual(
+        digitsOnlyExpected.toByteArray(StandardCharsets.UTF_8),
+        digitsOnlyInput.take(digitsOnlyExpected.length).toByteArray(StandardCharsets.UTF_8),
+      )
+    }
+    return false
+  }
+}
+
+sealed interface DesktopE2eeVerificationResult {
+  data object Loading : DesktopE2eeVerificationResult
+  data object NotStarted : DesktopE2eeVerificationResult
+  data class Ready(val fingerprint: DesktopE2eeVerificationFingerprint) : DesktopE2eeVerificationResult
+  data class Error(val message: String) : DesktopE2eeVerificationResult
 }
 
 /**
@@ -179,6 +251,76 @@ class DesktopE2eeEngine(private val ownerUserId: String) {
       }
       append("]}")
     }
+  }
+
+  fun computeSafetyVerification(
+    localUserId: String,
+    peerUserId: String,
+    peerIdentityPubB64: String,
+  ): DesktopE2eeVerificationFingerprint? = synchronized(lock) {
+    val cleanLocal = localUserId.trim()
+    val cleanPeer = peerUserId.trim()
+    if (cleanLocal.isEmpty() || cleanPeer.isEmpty() || peerIdentityPubB64.isBlank()) return@synchronized null
+    val peerRaw = runCatching { unb64(peerIdentityPubB64) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return@synchronized null
+    val peerWire = if (peerRaw.size == 32) withSignalPrefix(peerRaw) else peerRaw
+    val localWire = withSignalPrefix(identityPubRaw32)
+
+    fun partyDigits(userId: String, keyBytes: ByteArray): Pair<List<String>, ByteArray> {
+      val md = java.security.MessageDigest.getInstance("SHA-256")
+      val userBytes = userId.toByteArray(StandardCharsets.UTF_8)
+      var hash = md.digest(
+        ByteArray(2 + userBytes.size + keyBytes.size).apply {
+          this[0] = 0x00
+          this[1] = 0x01
+          System.arraycopy(userBytes, 0, this, 2, userBytes.size)
+          System.arraycopy(keyBytes, 0, this, 2 + userBytes.size, keyBytes.size)
+        },
+      )
+      repeat(511) {
+        md.reset()
+        md.update(hash)
+        md.update(keyBytes)
+        hash = md.digest()
+      }
+      val sixGroups = (0 until 6).map { g ->
+        val i = g * 5
+        val v = ((hash[i % hash.size].toLong() and 0xFFL) shl 32) or
+          ((hash[(i + 1) % hash.size].toLong() and 0xFFL) shl 24) or
+          ((hash[(i + 2) % hash.size].toLong() and 0xFFL) shl 16) or
+          ((hash[(i + 3) % hash.size].toLong() and 0xFFL) shl 8) or
+          (hash[(i + 4) % hash.size].toLong() and 0xFFL)
+        String.format(java.util.Locale.US, "%05d", (v % 100_000L))
+      }
+      return sixGroups to hash
+    }
+
+    val (localGroups, localHash) = partyDigits(cleanLocal, localWire)
+    val (peerGroups, peerHash) = partyDigits(cleanPeer, peerWire)
+    val localFirst = cleanLocal <= cleanPeer
+    val firstUser = if (localFirst) cleanLocal else cleanPeer
+    val secondUser = if (localFirst) cleanPeer else cleanLocal
+    val orderedGroups = if (localFirst) localGroups + peerGroups else peerGroups + localGroups
+    val combinedDigest = java.security.MessageDigest.getInstance("SHA-256").apply {
+      if (localFirst) {
+        update(localHash)
+        update(peerHash)
+      } else {
+        update(peerHash)
+        update(localHash)
+      }
+    }.digest()
+    val digestHex = combinedDigest.joinToString("") { "%02x".format(it) }
+    val qrPayload = "telefam-e2ee-v1:$firstUser:$secondUser:${digestHex.take(48)}"
+
+    DesktopE2eeVerificationFingerprint(
+      localUserId = cleanLocal,
+      peerUserId = cleanPeer,
+      groups = orderedGroups,
+      fullDigits = orderedGroups.joinToString(" "),
+      qrPayload = qrPayload,
+      digestHex = digestHex,
+      protocolLabel = "ECDH X25519",
+    )
   }
 
   fun compressAndEncrypt(peerPubB64: String, plaintextUtf8: String): DesktopEncryptedEnvelope = synchronized(lock) {

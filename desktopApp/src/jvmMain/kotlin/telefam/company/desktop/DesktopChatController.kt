@@ -14,6 +14,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
+data class DesktopChatReplyDraft(
+  val messageId: String,
+  val senderName: String,
+  val previewText: String,
+)
+
 class DesktopChatController(
   private val apiClient: DesktopApiClient,
   private val soundsEnabledProvider: () -> Boolean,
@@ -76,6 +82,9 @@ class DesktopChatController(
 
   private val _activeCall = MutableStateFlow<DesktopChatCallSession?>(null)
   val activeCall: StateFlow<DesktopChatCallSession?> = _activeCall.asStateFlow()
+
+  private val _replyingToMessage = MutableStateFlow<DesktopChatReplyDraft?>(null)
+  val replyingToMessage: StateFlow<DesktopChatReplyDraft?> = _replyingToMessage.asStateFlow()
 
   init {
     scope.launch {
@@ -180,6 +189,52 @@ class DesktopChatController(
     _activeConversationId.value = null
     _activeMessages.value = emptyList()
     _activeSecurityFlags.value = emptyList()
+    _replyingToMessage.value = null
+  }
+
+  fun startReply(message: DesktopChatMessage, senderName: String) {
+    val cleanSender = senderName.replace("\n", " ").trim().take(40).ifBlank { "Telefam" }
+    val rawPreview = when (message.messageType) {
+      "voice", "voice_once" -> "Voice message"
+      "sticker" -> "Sticker"
+      "gif" -> "GIF"
+      "clip" -> "Clip"
+      "star_gift" -> "Star gift"
+      else -> parseDesktopReplyQuote(message.plainText)?.body ?: message.plainText
+    }
+    val cleanPreview = rawPreview.replace("\n", " ").trim().take(120)
+    _replyingToMessage.value = DesktopChatReplyDraft(
+      messageId = message.messageId,
+      senderName = cleanSender,
+      previewText = cleanPreview,
+    )
+  }
+
+  fun cancelReply() {
+    _replyingToMessage.value = null
+  }
+
+  suspend fun loadE2eeVerification(peerUserId: String): DesktopE2eeVerificationResult = withContext(Dispatchers.IO) {
+    val engine = e2ee ?: return@withContext DesktopE2eeVerificationResult.Error("Encryption session unavailable")
+    val store = localStore ?: return@withContext DesktopE2eeVerificationResult.Error("Local store unavailable")
+    val cleanPeer = peerUserId.trim()
+    val cleanLocal = ownerUid.trim()
+    if (cleanLocal.isBlank() || cleanPeer.isBlank()) {
+      return@withContext DesktopE2eeVerificationResult.NotStarted
+    }
+    val hasMessages = store.messages.values.any { it.recipientUserId == cleanPeer || it.senderUserId == cleanPeer }
+    val cachedKey = store.peerBundles[cleanPeer]?.let { it.identityPubB64.ifBlank { it.signedPreKeyPubB64 } }.orEmpty()
+    val peerKey = cachedKey.ifBlank { fetchPeerEncryptionKey(cleanPeer, forceRefresh = true).orEmpty() }
+    if (peerKey.isBlank()) {
+      return@withContext if (!hasMessages) {
+        DesktopE2eeVerificationResult.NotStarted
+      } else {
+        DesktopE2eeVerificationResult.Error("Unable to load peer encryption key")
+      }
+    }
+    val fp = engine.computeSafetyVerification(cleanLocal, cleanPeer, peerKey)
+      ?: return@withContext DesktopE2eeVerificationResult.Error("Unable to compute safety number")
+    DesktopE2eeVerificationResult.Ready(fp)
   }
 
   fun openDirectConversationByUser(
@@ -270,7 +325,16 @@ class DesktopChatController(
   fun sendTextMessage(conversationId: String, peerUserId: String, text: String, forwardedFrom: String = "") {
     val clean = text.trim()
     if (clean.isBlank()) return
-    sendEnvelope(conversationId, peerUserId, "text", clean, forwardedFrom = forwardedFrom)
+    val reply = _replyingToMessage.value
+    val payload = if (reply != null && forwardedFrom.isBlank()) {
+      val cleanSender = reply.senderName.replace("\n", " ").trim().take(40)
+      val cleanPreview = reply.previewText.replace("\n", " ").trim().take(120)
+      "$cleanSender\n> $cleanPreview\n$clean"
+    } else {
+      clean
+    }
+    _replyingToMessage.value = null
+    sendEnvelope(conversationId, peerUserId, "text", payload, forwardedFrom = forwardedFrom)
   }
 
   fun sendGiflyMediaMessage(
@@ -1548,6 +1612,14 @@ class DesktopChatController(
         }
         "consume_view_once" -> {
           val r = apiClient.executeChatRaw("POST", "/v1/chat/messages/${DesktopChatCodec.urlEncode(op.targetMessageId)}/view-once/consume", "{}")
+          r != null && (r.first in 200..299 || r.first == 404)
+        }
+        "batch_conv" -> {
+          val r = apiClient.executeChatRaw("POST", "/v1/chat/conversations/batch-action", op.payloadJson)
+          r != null && r.first in 200..299
+        }
+        "receipt" -> {
+          val r = apiClient.executeChatRaw("POST", "/v1/chat/conversations/${DesktopChatCodec.urlEncode(op.conversationId)}/receipts", op.payloadJson)
           r != null && (r.first in 200..299 || r.first == 404)
         }
         else -> true
